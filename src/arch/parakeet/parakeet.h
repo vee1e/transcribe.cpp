@@ -8,6 +8,7 @@
 #pragma once
 
 #include "../sortformer/sortformer.h"  // embedded diarizer (multitalker bundle)
+#include "ane_encoder.h"
 #include "decoder.h"
 #include "transcribe-allowed-languages.h"
 #include "transcribe-backend.h"
@@ -156,6 +157,10 @@ struct ParakeetModel final : public transcribe_model {
     // decoder.h); the const-after-load mirror lets every context share it
     // without a per-run backend readback.
     HostDecoderWeights host_decoder;
+
+    // Optional Apple Neural Engine (CoreML) encoder, loaded when a matching
+    // `.ane` bundle directory is present alongside the GGUF.
+    ParakeetAneEncoder ane_encoder;
 
     // Embedded Sortformer diarizer (multitalker bundle GGUFs). Present iff
     // stt.parakeet.diarizer.embedded = true in the GGUF. The weight slots
@@ -504,6 +509,13 @@ struct ParakeetSession final : public transcribe_session {
     ParakeetSession() = default;
     ~ParakeetSession() override;
     void on_scratch_released() noexcept override;
+
+    // Session-level cache for compiled vocabulary bias (avoids rebuilding the
+    // trie and scanning every SentencePiece token on repeated dictations).
+    VocabularyBias           cached_vocab;
+    std::vector<std::string> cached_vocab_terms;
+    float                    cached_vocab_boost = -1.0f;
+    bool                     cached_vocab_valid = false;
 };
 
 // ---- Multitalker (bundle) internals ----------------------------------- //

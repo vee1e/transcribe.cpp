@@ -130,6 +130,11 @@ struct MelConfig {
 class MelFrontend {
   public:
     explicit MelFrontend(const MelConfig & cfg);
+    ~MelFrontend();
+    MelFrontend(const MelFrontend &) = delete;
+    MelFrontend & operator=(const MelFrontend &) = delete;
+    MelFrontend(MelFrontend && other) noexcept;
+    MelFrontend & operator=(MelFrontend && other) noexcept;
 
     // Run the full pipeline. pcm must be 16 kHz mono float32 in
     // [-1, 1]; n_samples is the number of input samples. The output
@@ -219,6 +224,8 @@ class MelFrontend {
     // vDSP, which carry their own twiddle factors). Empty when unused.
     std::vector<float> cos_lut_;
     std::vector<float> sin_lut_;
+    void *             vdsp_fft_setup_ = nullptr;
+    int                vdsp_log2n_     = 0;
 };
 
 }  // namespace transcribe

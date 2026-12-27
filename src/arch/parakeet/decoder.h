@@ -163,22 +163,30 @@ struct HostCtcHead {
 // sync via the assignment in build_host_decoder_weights.
 enum class HostHeadKind { TDT, RNNT, CTC };
 
+struct FastRnntWeights;
+
 // Bundle of everything the decoder needs at run time. Built once at
 // load() and stored on ParakeetModel; const-after-construction, shared
 // across every context. For CTC the predictor + joint mirrors stay
 // empty; for RNNT tdt_durations is empty and only the tdt_max_symbols
 // cap is reused.
 struct HostDecoderWeights {
-    HostHeadKind         head_kind = HostHeadKind::TDT;
-    HostPredictor        predictor;      // empty for CTC
-    HostJoint            joint;          // empty for CTC
-    HostCtcHead          ctc_head;       // empty for TDT/RNNT
-    std::vector<int32_t> tdt_durations;  // empty for RNNT/CTC
-    int                  tdt_max_symbols          = 0;
+    HostHeadKind                     head_kind = HostHeadKind::TDT;
+    HostPredictor                    predictor;      // empty for CTC
+    HostJoint                        joint;          // empty for CTC
+    HostCtcHead                      ctc_head;       // empty for TDT/RNNT
+    std::vector<int32_t>             tdt_durations;  // empty for RNNT/CTC
+    int                              tdt_max_symbols          = 0;
     // See ParakeetHParams::tdt_global_symbol_budget.
-    bool                 tdt_global_symbol_budget = false;
-    int                  blank_id                 = 0;  // unified: TDT/RNNT == pred_vocab - 1; CTC == ctc_head.blank_id
-    int                  n_vocab                  = 0;  // raw SP vocab size (excludes blank)
+    bool                             tdt_global_symbol_budget = false;
+    int                              blank_id = 0;  // unified: TDT/RNNT == pred_vocab - 1; CTC == ctc_head.blank_id
+    int                              n_vocab  = 0;  // raw SP vocab size (excludes blank)
+    std::unique_ptr<FastRnntWeights> fast_rnnt;
+
+    HostDecoderWeights();
+    ~HostDecoderWeights();
+    HostDecoderWeights(const HostDecoderWeights &)             = delete;
+    HostDecoderWeights & operator=(const HostDecoderWeights &) = delete;
 };
 
 // Build host mirrors from a loaded ParakeetModel. Reads tensor bytes
@@ -278,8 +286,9 @@ transcribe_status decode_rnnt_greedy(const HostDecoderWeights &  w,
                                      int                         d_enc,
                                      int                         n_threads,
                                      std::vector<TdtToken> &     out_tokens,
-                                     DecodeCapture *             capture = nullptr,
-                                     const allowed::ScriptMask * mask    = nullptr);
+                                     DecodeCapture *             capture          = nullptr,
+                                     const allowed::ScriptMask * mask             = nullptr,
+                                     bool                        enc_is_projected = false);
 
 // Streaming variant of RNN-T greedy decode. Consumes T_enc_new encoder
 // frames (the chunk just produced) and APPENDS emitted tokens to
@@ -297,8 +306,9 @@ transcribe_status decode_rnnt_greedy_streaming(const HostDecoderWeights &  w,
                                                int                         frame_offset,
                                                int                         n_threads,
                                                std::vector<TdtToken> &     out_tokens,
-                                               DecodeCapture *             capture = nullptr,
-                                               const allowed::ScriptMask * mask    = nullptr);
+                                               DecodeCapture *             capture          = nullptr,
+                                               const allowed::ScriptMask * mask             = nullptr,
+                                               bool                        enc_is_projected = false);
 
 // mask: when non-null, the token argmax skips the tokens it blocks
 // (run_params::allowed_languages on a SCRIPT model); blank always passes.
@@ -349,8 +359,9 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
                                    const TreeOptions &           options,
                                    const VocabularyBias &        bias,
                                    std::vector<TdtToken> &       out_tokens,
-                                   DecodeCapture *               capture = nullptr,
-                                   const allowed::ScriptMask *   mask    = nullptr);
+                                   DecodeCapture *               capture          = nullptr,
+                                   const allowed::ScriptMask *   mask             = nullptr,
+                                   bool                          enc_is_projected = false);
 
 // Vocabulary rescoring (vocabulary.h) of the tokens a decoder emitted
 // into `capture`. Ordinary spans whose window falls outside the captured

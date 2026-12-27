@@ -880,6 +880,20 @@ transcribe_status load_weights(Loader & loader, const transcribe_model_load_para
         return st;
     }
 
+    // Optional Apple Neural Engine (CoreML) encoder acceleration for
+    // Parakeet Unified EN 0.6B RNN-T offline models when a sibling `.ane`
+    // bundle directory is present.
+    if (m->hparams.head_kind == HeadKind::RNNT &&
+        (m->hparams.enc_att_context_style == ParakeetHParams::AttContextStyle::Regular ||
+         m->hparams.enc_att_context_style == ParakeetHParams::AttContextStyle::ChunkedLimitedWithRc) &&
+        m->hparams.enc_n_layers == 24 && m->hparams.enc_d_model == 1024 && !m->hparams.has_prompt &&
+        !m->hparams.kestrel_length_masking && m->diar == nullptr) {
+        const std::string ane_dir = resolve_parakeet_ane_dir(loader.path());
+        if (!ane_dir.empty()) {
+            m->ane_encoder.load(ane_dir, m->hparams.fe_num_mels, m->hparams.joint_hidden);
+        }
+    }
+
     // Multitalker bundle post-load: fuse the diarizer conformer's BN (needs
     // uploaded data) and build its ceil-framed mel frontend.
     if (m->diar != nullptr) {
@@ -1108,7 +1122,8 @@ static transcribe_status decode_and_populate(ParakeetSession *             pc,
                                              int                           T_enc,
                                              int                           d_enc,
                                              int                           utt_index,
-                                             const char *                  enc_dump_name_override = nullptr) {
+                                             const char *                  enc_dump_name_override = nullptr,
+                                             bool                          enc_is_projected       = false) {
     // Default dump name is "dec.enc_out"; the prompt-conditioned path
     // overrides to "dec.enc_out_prompted" so the comparator sees the
     // post-prompt tensor under its expected filename.
@@ -1128,12 +1143,54 @@ static transcribe_status decode_and_populate(ParakeetSession *             pc,
             dump_name.c_str(), enc, static_cast<long long>(T_enc) * static_cast<long long>(d_enc), shape, 2, stage);
     }
 
-    VocabularyBias vocabulary;
+    const VocabularyBias * vocab_ptr = nullptr;
+    VocabularyBias         local_vocab;
     if (pm->host_decoder.head_kind != HostHeadKind::CTC) {
-        if (const transcribe_status st = compile_vocabulary(pm->tok, params, vocabulary); st != TRANSCRIBE_OK) {
-            return st;
+        const bool can_cache = (params == nullptr || params->family == nullptr);
+        if (can_cache) {
+            const int32_t n_voc = (params != nullptr && params->vocabulary != nullptr) ? params->n_vocabulary : 0;
+            if (n_voc <= 0) {
+                vocab_ptr = &local_vocab;
+            } else {
+                bool hit = pc->cached_vocab_valid &&
+                           static_cast<int32_t>(pc->cached_vocab_terms.size()) == n_voc;
+                if (hit) {
+                    for (int32_t i = 0; i < n_voc; ++i) {
+                        const char * s = params->vocabulary[i] ? params->vocabulary[i] : "";
+                        if (pc->cached_vocab_terms[static_cast<size_t>(i)] != s) {
+                            hit = false;
+                            break;
+                        }
+                    }
+                }
+                if (hit) {
+                    vocab_ptr = &pc->cached_vocab;
+                } else {
+                    VocabularyBias compiled;
+                    if (const transcribe_status st = compile_vocabulary(pm->tok, params, compiled);
+                        st != TRANSCRIBE_OK) {
+                        return st;
+                    }
+                    pc->cached_vocab = std::move(compiled);
+                    pc->cached_vocab_terms.clear();
+                    pc->cached_vocab_terms.reserve(static_cast<size_t>(n_voc));
+                    for (int32_t i = 0; i < n_voc; ++i) {
+                        pc->cached_vocab_terms.emplace_back(params->vocabulary[i] ? params->vocabulary[i] : "");
+                    }
+                    pc->cached_vocab_valid = true;
+                    vocab_ptr              = &pc->cached_vocab;
+                }
+            }
+        } else {
+            if (const transcribe_status st = compile_vocabulary(pm->tok, params, local_vocab); st != TRANSCRIBE_OK) {
+                return st;
+            }
+            vocab_ptr = &local_vocab;
         }
+    } else {
+        vocab_ptr = &local_vocab;
     }
+    const VocabularyBias & vocabulary = *vocab_ptr;
     // RNN-T models bias inside the decoder (decode_rnnt_tree); TDT models
     // rescore the greedy transcript afterwards.
     const bool  tree_mode = vocabulary.active() && pm->host_decoder.head_kind == HostHeadKind::RNNT;
@@ -1158,7 +1215,7 @@ static transcribe_status decode_and_populate(ParakeetSession *             pc,
             case HostHeadKind::RNNT:
                 if (tree_mode) {
                     st = decode_rnnt_tree(pm->host_decoder, pm->tok, enc, T_enc, d_enc, pc->n_threads, tree_options,
-                                          vocabulary, pc->raw_tokens, nullptr, mask);
+                                          vocabulary, pc->raw_tokens, nullptr, mask, enc_is_projected);
                     if (st == TRANSCRIBE_OK) {
                         // Exact spellings need no acoustic score, so they
                         // apply even when the tree pruned the term's shadow.
@@ -1166,7 +1223,7 @@ static transcribe_status decode_and_populate(ParakeetSession *             pc,
                     }
                 } else {
                     st = decode_rnnt_greedy(pm->host_decoder, enc, T_enc, d_enc, pc->n_threads, pc->raw_tokens,
-                                            capture_out, mask);
+                                            capture_out, mask, enc_is_projected);
                 }
                 break;
             case HostHeadKind::CTC:
@@ -1452,6 +1509,24 @@ transcribe_status run_one_shot_inner(ParakeetSession *             pc,
         }
     }
 
+    const bool spk_supervision = (mt != nullptr && mt->use_kernel);
+    const bool kestrel_masks   = hp_run.kestrel_length_masking;
+
+    // Fast Apple Neural Engine (CoreML) path: runs BEFORE allocating the 4 MB
+    // ggml compute_ctx arena (which ANE never touches).
+    if (pm->ane_encoder.ready() && !spk_supervision && !kestrel_masks && !hp_run.has_prompt &&
+        !transcribe::debug::enabled()) {
+        const int64_t t_enc_start = ggml_time_us();
+        int           T_enc_ane   = 0;
+        if (pm->ane_encoder.encode(pc->mel_buf.data(), mel_n_frames, pc->enc_host, T_enc_ane)) {
+            pc->t_encode_us = ggml_time_us() - t_enc_start;
+            pc->t_decode_us = 0;
+            pc->encoder_out = nullptr;
+            return decode_and_populate(pc, pm, params, pc->enc_host.data(), T_enc_ane, pm->hparams.joint_hidden,
+                                       /*utt_index=*/-1, nullptr, /*enc_is_projected=*/true);
+        }
+    }
+
     // ----- Reset per-call compute state -----
     // Free the previous run's compute_ctx; encoder_out is invalidated.
     if (pc->compute_ctx != nullptr) {
@@ -1488,7 +1563,6 @@ transcribe_status run_one_shot_inner(ParakeetSession *             pc,
         resolved_kv = GGML_TYPE_F16;
     }
 
-    const bool           spk_supervision = (mt != nullptr && mt->use_kernel);
     // Kernel-mode chunk gating: sanitize the orchestrator's keep list
     // against the actual pre_encode output length (the orchestrator
     // builds its chunk grid from the diar frame count, which can trail
@@ -1506,7 +1580,6 @@ transcribe_status run_one_shot_inner(ParakeetSession *             pc,
         }
     }
     const int    mt_keep_frames = static_cast<int>(mt_keep.size());
-    const bool   kestrel_masks  = hp_run.kestrel_length_masking;
     EncoderBuild eb             = build_encoder_graph(pc->compute_ctx, pm->weights, hp_run, mel_n_frames, resolved_kv,
                                                       pm->backend.c_str(), /*buf_mask=*/nullptr, /*n_batch=*/1,
                                                       /*batch_var_len=*/kestrel_masks, spk_supervision, mt_keep_frames);
@@ -3312,6 +3385,50 @@ transcribe_status emit_buffered_chunk(ParakeetSession * pc,
     }
     pc->t_mel_us += ggml_time_us() - t_mel_start;
 
+    // Fast Apple Neural Engine (CoreML) path for buffered streaming windows.
+    if (pm->ane_encoder.ready() && !hp.has_prompt && !dump_on) {
+        const int64_t t_enc_start = ggml_time_us();
+        int           T_enc_ane   = 0;
+        if (pm->ane_encoder.encode_buffered(pc->mel_buf.data(), mel_n_frames, effective_T, pc->enc_host, T_enc_ane)) {
+            pc->t_encode_us += ggml_time_us() - t_enc_start;
+            pc->encoder_out = nullptr;
+
+            const int ctx_left_frames  = static_cast<int>(pc->buf_ctx_left / samples_per_frame);
+            const int ctx_chunk_frames = static_cast<int>(pc->buf_ctx_chunk / samples_per_frame);
+            auto      advance_cursor   = [&]() {
+                pc->buf_next_audio_read += num_new_samples;
+                pc->buf_chunk_step += 1;
+                pc->buf_initialized = true;
+            };
+            if (T_enc_ane <= ctx_left_frames) {
+                advance_cursor();
+                return TRANSCRIBE_OK;
+            }
+            const int T_chunk_avail = T_enc_ane - ctx_left_frames;
+            const int T_to_decode   = is_last_chunk ? T_chunk_avail : std::min(ctx_chunk_frames, T_chunk_avail);
+            if (T_to_decode <= 0) {
+                advance_cursor();
+                return TRANSCRIBE_OK;
+            }
+            const int     joint_h = pm->hparams.joint_hidden;
+            const float * enc_chunk =
+                pc->enc_host.data() + static_cast<size_t>(ctx_left_frames) * static_cast<size_t>(joint_h);
+            const int64_t t_dec_start = ggml_time_us();
+            if (const transcribe_status st = decode_rnnt_greedy_streaming(
+                    pm->host_decoder, enc_chunk, T_to_decode, joint_h, pc->stream_dec_state.lstm_state,
+                    pc->stream_dec_state.prev_token_id, static_cast<int>(pc->stream_dec_state.frame_offset),
+                    pc->n_threads, pc->raw_tokens, stream_capture_sink(pc, pm),
+                    script_mask_for(pc, pm, &pc->stream_run_params), /*enc_is_projected=*/true);
+                st != TRANSCRIBE_OK) {
+                return st;
+            }
+            pc->t_decode_us += ggml_time_us() - t_dec_start;
+            pc->stream_dec_state.frame_offset += T_to_decode;
+            advance_cursor();
+            return TRANSCRIBE_OK;
+        }
+    }
+
     ggml_type resolved_kv = GGML_TYPE_COUNT;
     if (pc->kv_type == TRANSCRIBE_KV_TYPE_F32) {
         resolved_kv = GGML_TYPE_F32;
@@ -4475,4 +4592,19 @@ extern "C" void transcribe_parakeet_buffered_stream_ext_init(struct transcribe_p
     p->left_ms  = -1;  // model default
     p->chunk_ms = -1;
     p->right_ms = -1;
+}
+
+extern "C" bool transcribe_parakeet_prewarm_ane(struct transcribe_session * session, int long_bucket) {
+    try {
+        if (session == nullptr || session->model == nullptr) {
+            return false;
+        }
+        auto * pm = dynamic_cast<transcribe::parakeet::ParakeetModel *>(session->model);
+        if (pm == nullptr || !pm->ane_encoder.ready()) {
+            return false;
+        }
+        return pm->ane_encoder.prewarm_bucket(long_bucket != 0);
+    } catch (...) {
+        return false;
+    }
 }

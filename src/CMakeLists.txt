@@ -232,7 +232,9 @@ target_link_libraries(transcribe
 # TRANSCRIBE_USE_SYSTEM_BLAS (default OFF; the fallback is within ~3%,
 # gigaam excepted, measured 2026-11-25).
 if(APPLE)
-    target_link_libraries(transcribe PRIVATE "-framework Accelerate")
+    target_sources(transcribe PRIVATE arch/parakeet/ane_encoder.mm)
+    set_source_files_properties(arch/parakeet/ane_encoder.mm PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
+    target_link_libraries(transcribe PRIVATE "-framework Accelerate" "-framework CoreML" "-framework Foundation")
     target_compile_definitions(transcribe PRIVATE TRANSCRIBE_HAS_BLAS=1)
 elseif(TRANSCRIBE_USE_SYSTEM_BLAS)
     # BLA_VENDOR can be set by the user to prefer a specific BLAS
@@ -296,6 +298,10 @@ elseif(TRANSCRIBE_USE_SYSTEM_BLAS)
     endif()
 else()
     message(STATUS "transcribe: TRANSCRIBE_USE_SYSTEM_BLAS=OFF — decoder uses scalar fallback (default)")
+endif()
+
+if(NOT APPLE)
+    target_sources(transcribe PRIVATE arch/parakeet/ane_encoder_stub.cpp)
 endif()
 
 if(PROJECT_VERSION_MAJOR EQUAL 0)

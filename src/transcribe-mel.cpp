@@ -349,6 +349,65 @@ MelFrontend::MelFrontend(const MelConfig & cfg) : cfg_(cfg) {
             sin_lut_[i]        = static_cast<float>(std::sin(theta));
         }
     }
+#ifdef __APPLE__
+    else if (cfg.n_fft > 1) {
+        int log2n = 0;
+        int tmp   = cfg.n_fft;
+        while (tmp > 1) {
+            tmp >>= 1;
+            ++log2n;
+        }
+        vdsp_log2n_     = log2n;
+        vdsp_fft_setup_ = static_cast<void *>(vDSP_create_fftsetupD(log2n, FFT_RADIX2));
+    }
+#endif
+}
+
+MelFrontend::~MelFrontend() {
+#ifdef __APPLE__
+    if (vdsp_fft_setup_ != nullptr) {
+        vDSP_destroy_fftsetupD(static_cast<FFTSetupD>(vdsp_fft_setup_));
+        vdsp_fft_setup_ = nullptr;
+    }
+#endif
+}
+
+MelFrontend::MelFrontend(MelFrontend && other) noexcept
+    : cfg_(std::move(other.cfg_)),
+      n_freq_(other.n_freq_),
+      window_(std::move(other.window_)),
+      mel_fb_(std::move(other.mel_fb_)),
+      fb_lo_(std::move(other.fb_lo_)),
+      fb_hi_(std::move(other.fb_hi_)),
+      cos_lut_(std::move(other.cos_lut_)),
+      sin_lut_(std::move(other.sin_lut_)),
+      vdsp_fft_setup_(other.vdsp_fft_setup_),
+      vdsp_log2n_(other.vdsp_log2n_) {
+    other.vdsp_fft_setup_ = nullptr;
+    other.vdsp_log2n_     = 0;
+}
+
+MelFrontend & MelFrontend::operator=(MelFrontend && other) noexcept {
+    if (this != &other) {
+#ifdef __APPLE__
+        if (vdsp_fft_setup_ != nullptr) {
+            vDSP_destroy_fftsetupD(static_cast<FFTSetupD>(vdsp_fft_setup_));
+        }
+#endif
+        cfg_                  = std::move(other.cfg_);
+        n_freq_               = other.n_freq_;
+        window_               = std::move(other.window_);
+        mel_fb_               = std::move(other.mel_fb_);
+        fb_lo_                = std::move(other.fb_lo_);
+        fb_hi_                = std::move(other.fb_hi_);
+        cos_lut_              = std::move(other.cos_lut_);
+        sin_lut_              = std::move(other.sin_lut_);
+        vdsp_fft_setup_       = other.vdsp_fft_setup_;
+        vdsp_log2n_           = other.vdsp_log2n_;
+        other.vdsp_fft_setup_ = nullptr;
+        other.vdsp_log2n_     = 0;
+    }
+    return *this;
 }
 
 int MelFrontend::n_frames_for(size_t n_samples) const {
@@ -608,30 +667,10 @@ transcribe_status MelFrontend::compute(const float *        pcm,
         std::vector<float> power(static_cast<size_t>(n_frames) * static_cast<size_t>(n_freq));
 
 #ifdef __APPLE__
-        // vDSP real-input FFT (fp64, vectorized via Accelerate SIMD).
-        int log2n = 0;
-        {
-            int tmp = n_fft;
-            while (tmp > 1) {
-                tmp >>= 1;
-                ++log2n;
-            }
-        }
-
-        // A single FFTSetupD is shared across threads: it stores
-        // precomputed twiddle factors, not transient state. vDSP's
-        // forward FFT is thread-safe given per-thread split-complex
-        // buffers.
-        FFTSetupD    fft_setup = vDSP_create_fftsetupD(log2n, FFT_RADIX2);
+        // Cached vDSP real-input FFT (fp64, vectorized via Accelerate SIMD).
+        const int    log2n     = vdsp_log2n_;
+        FFTSetupD    fft_setup = static_cast<FFTSetupD>(vdsp_fft_setup_);
         const size_t half_n    = static_cast<size_t>(n_fft / 2);
-
-        // Destroyed on every exit, including a worker exception rethrown by
-        // run_threaded.
-        struct FftSetupGuard {
-            FFTSetupD setup;
-
-            ~FftSetupGuard() { vDSP_destroy_fftsetupD(setup); }
-        } fft_setup_guard{ fft_setup };
 
         auto worker = [&](int tid) {
             std::vector<double>   fft_real(half_n);
@@ -716,9 +755,16 @@ transcribe_status MelFrontend::compute(const float *        pcm,
                     log_mel[i] = std::log(v);
                 }
             } else {
+#ifdef __APPLE__
+                const float eps = kLogEps;
+                vDSP_vsadd(log_mel.data(), 1, &eps, log_mel.data(), 1, static_cast<vDSP_Length>(total));
+                const int n_total = static_cast<int>(total);
+                vvlogf(log_mel.data(), log_mel.data(), &n_total);
+#else
                 for (size_t i = 0; i < total; ++i) {
                     log_mel[i] = std::log(log_mel[i] + kLogEps);
                 }
+#endif
             }
         }
 #else
