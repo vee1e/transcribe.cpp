@@ -18,6 +18,7 @@
 #include "transcribe-batch-util.h"
 #include "transcribe-debug.h"
 #include "transcribe-log.h"
+#include "transcribe-mmap.h"
 #include "vocabulary.h"
 #include "weights.h"
 
@@ -29,8 +30,15 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"  // ggml_threadpool_params_default (rest via registry)
 #include "ggml.h"
+#include "gguf.h"
 
+#include <cstdio>
+#include <fstream>
+#include <sys/stat.h>
 #include <thread>
+#if !defined(_WIN32)
+#    include <sys/mman.h>
+#endif
 
 #if TRANSCRIBE_HAS_BLAS
 #    ifdef __APPLE__
@@ -753,20 +761,31 @@ struct FastRnntWeights {
     int                           pred_vocab = 0;
     int                           joint_h    = 0;
     int                           joint_n    = 0;
-    // [pred_vocab + 1, 4*H], gate-interleaved per hidden element:
-    // for element j in [0, H): [i_j, f_j, g_j, o_j] at offset j*4 + {0,1,2,3}
-    std::vector<float>            wx0_emb_lut;
-    // Wh0 quantized int8, gate-interleaved [H, 4, H] + per-row scale [H, 4]
+    // Optional owned heap backing (non-ANE path) or clean read-only mmap backing (ANE path)
+    transcribe::MappedFile        mmap_backing;
+    std::vector<__fp16>           wx0_emb_lut;
     std::vector<int8_t>           wh0_i8;
     std::vector<float>            wh0_sw;
-    // Layer-1 [Wx1 | Wh1] quantized int8, gate-interleaved [H, 4, 2*H] + scale [H, 4] + bias [H, 4]
     std::vector<int8_t>           w1_cat_i8;
     std::vector<float>            w1_cat_sw;
     std::vector<float>            b1_interleaved;
-    // joint.pred quantized int8 [joint_h, H] + scale [joint_h] + bias [joint_h]
     std::vector<int8_t>           jp_i8;
     std::vector<float>            jp_sw;
     std::vector<float>            jp_b;
+    // Active read-only views (pointing either at vectors above or into mmap_backing)
+    const __fp16 *                wx0_emb_lut_p    = nullptr;
+    const int8_t *                wh0_i8_p         = nullptr;
+    const float *                 wh0_sw_p         = nullptr;
+    const int8_t *                w1_cat_i8_p      = nullptr;
+    const float *                 w1_cat_sw_p      = nullptr;
+    const float *                 b1_interleaved_p = nullptr;
+    const int8_t *                jp_i8_p          = nullptr;
+    const float *                 jp_sw_p          = nullptr;
+    const float *                 jp_b_p           = nullptr;
+    const int8_t *                jo_w_i8_p        = nullptr;
+    const float *                 jo_w_sw_p        = nullptr;
+    const float *                 jo_b_p           = nullptr;
+    int                           joint_n_pad4     = 0;
     std::mutex                    pool_mtx;
     std::unique_ptr<FastSpinPool> pool;
 };
@@ -837,6 +856,61 @@ static inline int32x4_t dot4_i8_vec(const int8_t * w4, const int8_t * x, int K) 
     return vpaddq_s32(p01, p23);
 }
 
+static inline void fast_joint_out_i8(FastRnntWeights & fw,
+                                     const float *     h_joint,
+                                     int               n,
+                                     float *           logits_out,
+                                     bool              use_pool) {
+    const int joint_h  = fw.joint_h;
+    const int joint_n  = fw.joint_n;
+    const int n_pad4   = fw.joint_n_pad4;
+    const int8_t * jw  = fw.jo_w_i8_p;
+    const float *  jsw = fw.jo_w_sw_p;
+    const float *  jb  = fw.jo_b_p;
+    alignas(16) int8_t q_buf[8][1024];  // stack-only, zero malloc (joint_h <= 1024, n <= 8)
+    float              scales[8];
+    const int          nb = std::min(n, 8);
+    for (int k = 0; k < nb; ++k) {
+        scales[k] = quantize_f32_to_i8(h_joint + static_cast<size_t>(k) * static_cast<size_t>(joint_h), joint_h, q_buf[k]);
+    }
+    auto run_rows = [&](int r0, int r1) {
+        for (int k = 0; k < nb; ++k) {
+            const float32x4_t vsx = vdupq_n_f32(scales[k]);
+            float *           out = logits_out + static_cast<size_t>(k) * static_cast<size_t>(joint_n);
+            const int8_t *    qk  = q_buf[k];
+            for (int r = r0; r < r1; r += 4) {
+                const float32x4_t acc =
+                    vcvtq_f32_s32(dot4_i8_vec(jw + static_cast<size_t>(r) * static_cast<size_t>(joint_h), qk, joint_h));
+                const float32x4_t sw  = vmulq_f32(vld1q_f32(jsw + r), vsx);
+                const float32x4_t val = vfmaq_f32(vld1q_f32(jb + r), acc, sw);
+                if (r + 4 <= joint_n) {
+                    vst1q_f32(out + r, val);
+                } else {
+                    alignas(16) float tmp[4];
+                    vst1q_f32(tmp, val);
+                    for (int i = 0; r + i < joint_n; ++i) {
+                        out[r + i] = tmp[i];
+                    }
+                }
+            }
+        }
+    };
+    if (!use_pool) {
+        run_rows(0, n_pad4);
+    } else {
+        std::atomic<int> next_r{ 0 };
+        fw.pool->run([&](int) {
+            for (;;) {
+                const int r0 = next_r.fetch_add(64, std::memory_order_relaxed);
+                if (r0 >= n_pad4) {
+                    break;
+                }
+                run_rows(r0, std::min(n_pad4, r0 + 64));
+            }
+        });
+    }
+}
+
 static inline float32x4_t fast_tanh_v4(float32x4_t x) {
     const float32x4_t lim = vdupq_n_f32(4.97f);
     x                     = vmaxq_f32(vnegq_f32(lim), vminq_f32(lim, x));
@@ -900,6 +974,100 @@ static inline void quantize_row_i8(const float * src, int K, int8_t * dst, float
     scale_out = amax / 127.0f;
 }
 
+static int resolve_fast_rnnt_threads() {
+    int nt = 4;
+    if (const char * env = std::getenv("TRANSCRIBE_FAST_RNNT_THREADS"); env != nullptr && env[0] != '\0') {
+        const int parsed = std::atoi(env);
+        if (parsed >= 1 && parsed <= 8) {
+            nt = parsed;
+        }
+    }
+    return nt;
+}
+
+static void pack_fast_rnnt_arrays(int H,
+                                  int pred_vocab,
+                                  int joint_h,
+                                  const float * embed_w,
+                                  const float * wx0,
+                                  const float * wh0,
+                                  const float * b0,
+                                  const float * wx1,
+                                  const float * wh1,
+                                  const float * b1,
+                                  const float * jpw,
+                                  const float * jpb,
+                                  __fp16 *      wx0_emb_lut,
+                                  int8_t *      wh0_i8,
+                                  float *       wh0_sw,
+                                  int8_t *      w1_cat_i8,
+                                  float *       w1_cat_sw,
+                                  float *       b1_interleaved,
+                                  int8_t *      jp_i8,
+                                  float *       jp_sw,
+                                  float *       jp_b) {
+    const int G  = 4 * H;
+    const int K1 = 2 * H;
+
+    // 1. Precompute Wx0 @ embed_w^T + b0 in gate-interleaved fp16 [pred_vocab + 1, H, 4].
+    std::vector<float> tmp_lut(static_cast<size_t>(pred_vocab) * static_cast<size_t>(G));
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, pred_vocab, G, H, 1.0f, embed_w, H, wx0, H, 0.0f,
+                tmp_lut.data(), G);
+    for (int t = 0; t < pred_vocab; ++t) {
+        const float * src = tmp_lut.data() + static_cast<size_t>(t) * static_cast<size_t>(G);
+        __fp16 *      dst = wx0_emb_lut + static_cast<size_t>(t) * static_cast<size_t>(G);
+        for (int j = 0; j < H; ++j) {
+            dst[4 * j + 0] = static_cast<__fp16>(src[j + 0 * H] + b0[j + 0 * H]);
+            dst[4 * j + 1] = static_cast<__fp16>(src[j + 1 * H] + b0[j + 1 * H]);
+            dst[4 * j + 2] = static_cast<__fp16>(src[j + 2 * H] + b0[j + 2 * H]);
+            dst[4 * j + 3] = static_cast<__fp16>(src[j + 3 * H] + b0[j + 3 * H]);
+        }
+    }
+    {
+        __fp16 * dst = wx0_emb_lut + static_cast<size_t>(pred_vocab) * static_cast<size_t>(G);
+        for (int j = 0; j < H; ++j) {
+            dst[4 * j + 0] = static_cast<__fp16>(b0[j + 0 * H]);
+            dst[4 * j + 1] = static_cast<__fp16>(b0[j + 1 * H]);
+            dst[4 * j + 2] = static_cast<__fp16>(b0[j + 2 * H]);
+            dst[4 * j + 3] = static_cast<__fp16>(b0[j + 3 * H]);
+        }
+    }
+    std::vector<float>().swap(tmp_lut);
+
+    // 2. Quantize Wh0 in gate-interleaved layout [H, 4, H].
+    for (int j = 0; j < H; ++j) {
+        for (int g = 0; g < 4; ++g) {
+            const int dst_r = 4 * j + g;
+            const int src_r = g * H + j;
+            quantize_row_i8(wh0 + static_cast<size_t>(src_r) * static_cast<size_t>(H), H,
+                            wh0_i8 + static_cast<size_t>(dst_r) * static_cast<size_t>(H), wh0_sw[dst_r]);
+        }
+    }
+
+    // 3. Quantize [Wx1 | Wh1] concatenated in gate-interleaved layout [H, 4, 2*H].
+    std::vector<float> cat_row(static_cast<size_t>(K1));
+    for (int j = 0; j < H; ++j) {
+        for (int g = 0; g < 4; ++g) {
+            const int dst_r = 4 * j + g;
+            const int src_r = g * H + j;
+            std::memcpy(cat_row.data(), wx1 + static_cast<size_t>(src_r) * static_cast<size_t>(H),
+                        static_cast<size_t>(H) * sizeof(float));
+            std::memcpy(cat_row.data() + H, wh1 + static_cast<size_t>(src_r) * static_cast<size_t>(H),
+                        static_cast<size_t>(H) * sizeof(float));
+            quantize_row_i8(cat_row.data(), K1, w1_cat_i8 + static_cast<size_t>(dst_r) * static_cast<size_t>(K1),
+                            w1_cat_sw[dst_r]);
+            b1_interleaved[dst_r] = b1[src_r];
+        }
+    }
+
+    // 4. Quantize joint.pred [joint_h, H].
+    std::memcpy(jp_b, jpb, static_cast<size_t>(joint_h) * sizeof(float));
+    for (int r = 0; r < joint_h; ++r) {
+        quantize_row_i8(jpw + static_cast<size_t>(r) * static_cast<size_t>(H), H,
+                        jp_i8 + static_cast<size_t>(r) * static_cast<size_t>(H), jp_sw[r]);
+    }
+}
+
 static void build_fast_rnnt_weights(HostDecoderWeights & out) {
     if (out.head_kind != HostHeadKind::RNNT || out.predictor.lstm.size() != 2 || !out.predictor.lstm_ready ||
         !out.joint.w_ready || out.joint.activation != "relu") {
@@ -927,91 +1095,321 @@ static void build_fast_rnnt_weights(HostDecoderWeights & out) {
 
     auto      fw   = std::make_unique<FastRnntWeights>();
     const int G    = 4 * H;
+    const int K1   = 2 * H;
     fw->H          = H;
     fw->pred_vocab = pred_vocab;
     fw->joint_h    = joint_h;
     fw->joint_n    = joint_n;
 
-    // 1. Precompute Wx0 @ embed_w^T + b0 in gate-interleaved order [pred_vocab + 1, H, 4].
-    std::vector<float> tmp_lut(static_cast<size_t>(pred_vocab) * static_cast<size_t>(G));
-    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, pred_vocab, G, H, 1.0f, out.predictor.embed_w.data(), H, wx0,
-                H, 0.0f, tmp_lut.data(), G);
     fw->wx0_emb_lut.resize(static_cast<size_t>(pred_vocab + 1) * static_cast<size_t>(G));
-    for (int t = 0; t < pred_vocab; ++t) {
-        const float * src = tmp_lut.data() + static_cast<size_t>(t) * static_cast<size_t>(G);
-        float *       dst = fw->wx0_emb_lut.data() + static_cast<size_t>(t) * static_cast<size_t>(G);
-        for (int j = 0; j < H; ++j) {
-            dst[4 * j + 0] = src[j + 0 * H] + b0[j + 0 * H];
-            dst[4 * j + 1] = src[j + 1 * H] + b0[j + 1 * H];
-            dst[4 * j + 2] = src[j + 2 * H] + b0[j + 2 * H];
-            dst[4 * j + 3] = src[j + 3 * H] + b0[j + 3 * H];
-        }
-    }
-    // Row `pred_vocab` is the start-of-sequence (last_token < 0) zero-embedding row (= b0).
-    {
-        float * dst = fw->wx0_emb_lut.data() + static_cast<size_t>(pred_vocab) * static_cast<size_t>(G);
-        for (int j = 0; j < H; ++j) {
-            dst[4 * j + 0] = b0[j + 0 * H];
-            dst[4 * j + 1] = b0[j + 1 * H];
-            dst[4 * j + 2] = b0[j + 2 * H];
-            dst[4 * j + 3] = b0[j + 3 * H];
-        }
-    }
-
-    // 2. Quantize Wh0 in gate-interleaved layout [H, 4, H].
     fw->wh0_i8.resize(static_cast<size_t>(G) * static_cast<size_t>(H));
     fw->wh0_sw.resize(static_cast<size_t>(G));
-    for (int j = 0; j < H; ++j) {
-        for (int g = 0; g < 4; ++g) {
-            const int dst_r = 4 * j + g;
-            const int src_r = g * H + j;
-            quantize_row_i8(wh0 + static_cast<size_t>(src_r) * static_cast<size_t>(H), H,
-                            fw->wh0_i8.data() + static_cast<size_t>(dst_r) * static_cast<size_t>(H),
-                            fw->wh0_sw[static_cast<size_t>(dst_r)]);
-        }
-    }
-
-    // 3. Quantize [Wx1 | Wh1] concatenated in gate-interleaved layout [H, 4, 2*H].
-    const int K1 = 2 * H;
     fw->w1_cat_i8.resize(static_cast<size_t>(G) * static_cast<size_t>(K1));
     fw->w1_cat_sw.resize(static_cast<size_t>(G));
     fw->b1_interleaved.resize(static_cast<size_t>(G));
-    std::vector<float> cat_row(static_cast<size_t>(K1));
-    for (int j = 0; j < H; ++j) {
-        for (int g = 0; g < 4; ++g) {
-            const int dst_r = 4 * j + g;
-            const int src_r = g * H + j;
-            std::memcpy(cat_row.data(), wx1 + static_cast<size_t>(src_r) * static_cast<size_t>(H),
-                        static_cast<size_t>(H) * sizeof(float));
-            std::memcpy(cat_row.data() + H, wh1 + static_cast<size_t>(src_r) * static_cast<size_t>(H),
-                        static_cast<size_t>(H) * sizeof(float));
-            quantize_row_i8(cat_row.data(), K1,
-                            fw->w1_cat_i8.data() + static_cast<size_t>(dst_r) * static_cast<size_t>(K1),
-                            fw->w1_cat_sw[static_cast<size_t>(dst_r)]);
-            fw->b1_interleaved[static_cast<size_t>(dst_r)] = b1[src_r];
-        }
-    }
-
-    // 4. Quantize joint.pred [joint_h, H].
     fw->jp_i8.resize(static_cast<size_t>(joint_h) * static_cast<size_t>(H));
     fw->jp_sw.resize(static_cast<size_t>(joint_h));
-    fw->jp_b.assign(jpb, jpb + joint_h);
-    for (int r = 0; r < joint_h; ++r) {
-        quantize_row_i8(jpw + static_cast<size_t>(r) * static_cast<size_t>(H), H,
-                        fw->jp_i8.data() + static_cast<size_t>(r) * static_cast<size_t>(H),
-                        fw->jp_sw[static_cast<size_t>(r)]);
+    fw->jp_b.resize(static_cast<size_t>(joint_h));
+
+    pack_fast_rnnt_arrays(H, pred_vocab, joint_h, out.predictor.embed_w.data(), wx0, wh0, b0, wx1, wh1, b1, jpw, jpb,
+                          fw->wx0_emb_lut.data(), fw->wh0_i8.data(), fw->wh0_sw.data(), fw->w1_cat_i8.data(),
+                          fw->w1_cat_sw.data(), fw->b1_interleaved.data(), fw->jp_i8.data(), fw->jp_sw.data(),
+                          fw->jp_b.data());
+
+    fw->wx0_emb_lut_p    = fw->wx0_emb_lut.data();
+    fw->wh0_i8_p         = fw->wh0_i8.data();
+    fw->wh0_sw_p         = fw->wh0_sw.data();
+    fw->w1_cat_i8_p      = fw->w1_cat_i8.data();
+    fw->w1_cat_sw_p      = fw->w1_cat_sw.data();
+    fw->b1_interleaved_p = fw->b1_interleaved.data();
+    fw->jp_i8_p          = fw->jp_i8.data();
+    fw->jp_sw_p          = fw->jp_sw.data();
+    fw->jp_b_p           = fw->jp_b.data();
+    fw->pool             = std::make_unique<FastSpinPool>(resolve_fast_rnnt_threads());
+    fw->ready            = true;
+    out.fast_rnnt        = std::move(fw);
+}
+
+struct FastDecCacheHeader {
+    uint32_t magic;       // 'VXFD'
+    uint32_t version;     // 1
+    uint64_t gguf_size;
+    int64_t  gguf_mtime;
+    int32_t  H;
+    int32_t  pred_vocab;
+    int32_t  joint_h;
+    int32_t  joint_n;
+    uint64_t total_bytes;
+    uint64_t reserved[2];
+};
+static_assert(sizeof(FastDecCacheHeader) == 64, "header must be 64-byte aligned");
+
+struct FastDecLayout {
+    size_t off_wx0, off_wh0_i8, off_wh0_sw, off_w1_i8, off_w1_sw, off_b1;
+    size_t off_jp_i8, off_jp_sw, off_jp_b, off_jo_i8, off_jo_sw, off_jo_b, total;
+    int    joint_n_pad4;
+
+    static size_t align64(size_t n) { return (n + 63u) & ~size_t(63u); }
+
+    static FastDecLayout compute(int H, int pred_vocab, int joint_h, int joint_n) {
+        FastDecLayout L{};
+        const size_t  G  = static_cast<size_t>(4 * H);
+        const size_t  K1 = static_cast<size_t>(2 * H);
+        L.joint_n_pad4   = (joint_n + 3) & ~3;
+        size_t        o  = sizeof(FastDecCacheHeader);
+        L.off_wx0        = o;
+        o += align64(static_cast<size_t>(pred_vocab + 1) * G * sizeof(__fp16));
+        L.off_wh0_i8 = o;
+        o += align64(G * static_cast<size_t>(H) * sizeof(int8_t));
+        L.off_wh0_sw = o;
+        o += align64(G * sizeof(float));
+        L.off_w1_i8 = o;
+        o += align64(G * K1 * sizeof(int8_t));
+        L.off_w1_sw = o;
+        o += align64(G * sizeof(float));
+        L.off_b1 = o;
+        o += align64(G * sizeof(float));
+        L.off_jp_i8 = o;
+        o += align64(static_cast<size_t>(joint_h) * static_cast<size_t>(H) * sizeof(int8_t));
+        L.off_jp_sw = o;
+        o += align64(static_cast<size_t>(joint_h) * sizeof(float));
+        L.off_jp_b = o;
+        o += align64(static_cast<size_t>(joint_h) * sizeof(float));
+        L.off_jo_i8 = o;
+        o += align64(static_cast<size_t>(L.joint_n_pad4) * static_cast<size_t>(joint_h) * sizeof(int8_t));
+        L.off_jo_sw = o;
+        o += align64(static_cast<size_t>(L.joint_n_pad4) * sizeof(float));
+        L.off_jo_b = o;
+        o += align64(static_cast<size_t>(L.joint_n_pad4) * sizeof(float));
+        L.total = o;
+        return L;
+    }
+};
+
+static bool read_gguf_tensor_f32_direct(const gguf_context * gguf,
+                                        ggml_context *       ctx,
+                                        const uint8_t *      base,
+                                        size_t               file_size,
+                                        const char *         name,
+                                        size_t               expected_nelem,
+                                        std::vector<float> & out) {
+    const int64_t tid = gguf_find_tensor(gguf, name);
+    if (tid < 0) {
+        return false;
+    }
+    const ggml_tensor * t = ggml_get_tensor(ctx, name);
+    if (t == nullptr) {
+        return false;
+    }
+    const int64_t nelem  = ggml_nelements(t);
+    const size_t  nbytes = ggml_nbytes(t);
+    const size_t  off    = gguf_get_data_offset(gguf) + gguf_get_tensor_offset(gguf, tid);
+    if (nelem <= 0 || static_cast<size_t>(nelem) != expected_nelem || off + nbytes > file_size) {
+        return false;
+    }
+    out.resize(expected_nelem);
+    const uint8_t * src = base + off;
+    if (t->type == GGML_TYPE_F32) {
+        std::memcpy(out.data(), src, nbytes);
+        return true;
+    }
+    const auto * tt = ggml_get_type_traits(t->type);
+    if (tt == nullptr || tt->to_float == nullptr) {
+        return false;
+    }
+    tt->to_float(src, out.data(), nelem);
+    return true;
+}
+
+bool build_ane_fast_decoder_from_gguf(const std::string &     gguf_path,
+                                      const ParakeetHParams & hp,
+                                      HostDecoderWeights &    out) {
+    if (hp.head_kind != HeadKind::RNNT || hp.pred_n_layers != 2 || hp.joint_activation != "relu") {
+        return false;
+    }
+    const int H          = hp.pred_hidden;
+    const int pred_vocab = hp.pred_vocab;
+    const int joint_h    = hp.joint_hidden;
+    const int joint_n    = hp.joint_n_classes();
+    if (H <= 0 || (H % 16) != 0 || joint_h <= 0 || (joint_h % 4) != 0 || pred_vocab <= 0 || joint_n <= 0) {
+        return false;
+    }
+    struct stat st{};
+    if (stat(gguf_path.c_str(), &st) != 0 || st.st_size <= 0) {
+        return false;
+    }
+    const uint64_t      gguf_size  = static_cast<uint64_t>(st.st_size);
+    const int64_t       gguf_mtime = static_cast<int64_t>(st.st_mtime);
+    const FastDecLayout L          = FastDecLayout::compute(H, pred_vocab, joint_h, joint_n);
+    const std::string   cache_path = gguf_path + ".fastdec.v2";
+
+    auto try_map_cache = [&](std::unique_ptr<FastRnntWeights> & fw_out) -> bool {
+        auto        fw = std::make_unique<FastRnntWeights>();
+        std::string why;
+        if (!fw->mmap_backing.open(cache_path, &why) || fw->mmap_backing.size() != L.total) {
+            return false;
+        }
+        const auto * hdr = static_cast<const FastDecCacheHeader *>(fw->mmap_backing.addr());
+        if (hdr->magic != 0x44465856u || hdr->version != 2u || hdr->gguf_size != gguf_size ||
+            hdr->gguf_mtime != gguf_mtime || hdr->H != H || hdr->pred_vocab != pred_vocab || hdr->joint_h != joint_h ||
+            hdr->joint_n != joint_n || hdr->total_bytes != L.total) {
+            return false;
+        }
+        const auto * base    = static_cast<const uint8_t *>(fw->mmap_backing.addr());
+        fw->H                = H;
+        fw->pred_vocab       = pred_vocab;
+        fw->joint_h          = joint_h;
+        fw->joint_n          = joint_n;
+        fw->joint_n_pad4     = L.joint_n_pad4;
+        fw->wx0_emb_lut_p    = reinterpret_cast<const __fp16 *>(base + L.off_wx0);
+        fw->wh0_i8_p         = reinterpret_cast<const int8_t *>(base + L.off_wh0_i8);
+        fw->wh0_sw_p         = reinterpret_cast<const float *>(base + L.off_wh0_sw);
+        fw->w1_cat_i8_p      = reinterpret_cast<const int8_t *>(base + L.off_w1_i8);
+        fw->w1_cat_sw_p      = reinterpret_cast<const float *>(base + L.off_w1_sw);
+        fw->b1_interleaved_p = reinterpret_cast<const float *>(base + L.off_b1);
+        fw->jp_i8_p          = reinterpret_cast<const int8_t *>(base + L.off_jp_i8);
+        fw->jp_sw_p          = reinterpret_cast<const float *>(base + L.off_jp_sw);
+        fw->jp_b_p           = reinterpret_cast<const float *>(base + L.off_jp_b);
+        fw->jo_w_i8_p        = reinterpret_cast<const int8_t *>(base + L.off_jo_i8);
+        fw->jo_w_sw_p        = reinterpret_cast<const float *>(base + L.off_jo_sw);
+        fw->jo_b_p           = reinterpret_cast<const float *>(base + L.off_jo_b);
+        fw->pool             = std::make_unique<FastSpinPool>(resolve_fast_rnnt_threads());
+        fw->ready            = true;
+        fw_out               = std::move(fw);
+        return true;
+    };
+
+    std::unique_ptr<FastRnntWeights> fw;
+    if (!try_map_cache(fw)) {
+        // First-run cache build: open GGUF read-only, extract only the 11 decoder tensors,
+        // write packed cache atomically, then unmap GGUF immediately.
+        ggml_context *   ctx_meta = nullptr;
+        gguf_init_params gp{};
+        gp.no_alloc         = true;
+        gp.ctx              = &ctx_meta;
+        gguf_context * gguf = gguf_init_from_file(gguf_path.c_str(), gp);
+        if (gguf == nullptr || ctx_meta == nullptr) {
+            if (gguf) gguf_free(gguf);
+            if (ctx_meta) ggml_free(ctx_meta);
+            return false;
+        }
+        transcribe::MappedFile gguf_map;
+        std::string            why;
+        if (!gguf_map.open(gguf_path, &why)) {
+            gguf_free(gguf);
+            ggml_free(ctx_meta);
+            return false;
+        }
+        const auto * base = static_cast<const uint8_t *>(gguf_map.addr());
+        const size_t fsz  = gguf_map.size();
+        const size_t G    = static_cast<size_t>(4 * H);
+        const size_t mat  = G * static_cast<size_t>(H);
+
+        std::vector<float> embed_w, wx0, wh0, b0, wx1, wh1, b1, jpw, jpb, jow, job;
+        bool               ok =
+            read_gguf_tensor_f32_direct(gguf, ctx_meta, base, fsz, "pred.embed.weight",
+                                        static_cast<size_t>(pred_vocab) * static_cast<size_t>(H), embed_w) &&
+            read_gguf_tensor_f32_direct(gguf, ctx_meta, base, fsz, "pred.lstm.0.Wx", mat, wx0) &&
+            read_gguf_tensor_f32_direct(gguf, ctx_meta, base, fsz, "pred.lstm.0.Wh", mat, wh0) &&
+            read_gguf_tensor_f32_direct(gguf, ctx_meta, base, fsz, "pred.lstm.0.bias", G, b0) &&
+            read_gguf_tensor_f32_direct(gguf, ctx_meta, base, fsz, "pred.lstm.1.Wx", mat, wx1) &&
+            read_gguf_tensor_f32_direct(gguf, ctx_meta, base, fsz, "pred.lstm.1.Wh", mat, wh1) &&
+            read_gguf_tensor_f32_direct(gguf, ctx_meta, base, fsz, "pred.lstm.1.bias", G, b1) &&
+            read_gguf_tensor_f32_direct(gguf, ctx_meta, base, fsz, "joint.pred.weight",
+                                        static_cast<size_t>(joint_h) * static_cast<size_t>(H), jpw) &&
+            read_gguf_tensor_f32_direct(gguf, ctx_meta, base, fsz, "joint.pred.bias", static_cast<size_t>(joint_h),
+                                        jpb) &&
+            read_gguf_tensor_f32_direct(gguf, ctx_meta, base, fsz, "joint.out.weight",
+                                        static_cast<size_t>(joint_n) * static_cast<size_t>(joint_h), jow) &&
+            read_gguf_tensor_f32_direct(gguf, ctx_meta, base, fsz, "joint.out.bias", static_cast<size_t>(joint_n), job);
+
+        gguf_map.reset();
+        gguf_free(gguf);
+        ggml_free(ctx_meta);
+        if (!ok) {
+            return false;
+        }
+
+        std::vector<uint8_t> blob(L.total, 0);
+        auto *               hdr = reinterpret_cast<FastDecCacheHeader *>(blob.data());
+        hdr->magic               = 0x44465856u;
+        hdr->version             = 2u;
+        hdr->gguf_size           = gguf_size;
+        hdr->gguf_mtime          = gguf_mtime;
+        hdr->H                   = H;
+        hdr->pred_vocab          = pred_vocab;
+        hdr->joint_h             = joint_h;
+        hdr->joint_n             = joint_n;
+        hdr->total_bytes         = L.total;
+
+        pack_fast_rnnt_arrays(H, pred_vocab, joint_h, embed_w.data(), wx0.data(), wh0.data(), b0.data(), wx1.data(),
+                              wh1.data(), b1.data(), jpw.data(), jpb.data(),
+                              reinterpret_cast<__fp16 *>(blob.data() + L.off_wx0),
+                              reinterpret_cast<int8_t *>(blob.data() + L.off_wh0_i8),
+                              reinterpret_cast<float *>(blob.data() + L.off_wh0_sw),
+                              reinterpret_cast<int8_t *>(blob.data() + L.off_w1_i8),
+                              reinterpret_cast<float *>(blob.data() + L.off_w1_sw),
+                              reinterpret_cast<float *>(blob.data() + L.off_b1),
+                              reinterpret_cast<int8_t *>(blob.data() + L.off_jp_i8),
+                              reinterpret_cast<float *>(blob.data() + L.off_jp_sw),
+                              reinterpret_cast<float *>(blob.data() + L.off_jp_b));
+        auto * jo_i8 = reinterpret_cast<int8_t *>(blob.data() + L.off_jo_i8);
+        auto * jo_sw = reinterpret_cast<float *>(blob.data() + L.off_jo_sw);
+        for (int r = 0; r < joint_n; ++r) {
+            quantize_row_i8(jow.data() + static_cast<size_t>(r) * static_cast<size_t>(joint_h), joint_h,
+                            jo_i8 + static_cast<size_t>(r) * static_cast<size_t>(joint_h), jo_sw[r]);
+        }
+        std::memcpy(blob.data() + L.off_jo_b, job.data(), job.size() * sizeof(float));
+
+        const std::string tmp_path = cache_path + ".tmp";
+        {
+            std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+            if (!ofs || !ofs.write(reinterpret_cast<const char *>(blob.data()), static_cast<std::streamsize>(L.total))) {
+                std::remove(tmp_path.c_str());
+                return false;
+            }
+        }
+        if (std::rename(tmp_path.c_str(), cache_path.c_str()) != 0) {
+            std::remove(tmp_path.c_str());
+            return false;
+        }
+        log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "parakeet ANE: built packed decoder cache (%.1f MiB): %s",
+                static_cast<double>(L.total) / (1024.0 * 1024.0), cache_path.c_str());
+        if (!try_map_cache(fw)) {
+            return false;
+        }
+    } else {
+        log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "parakeet ANE: mapped packed decoder cache (%.1f MiB clean mmap)",
+                static_cast<double>(L.total) / (1024.0 * 1024.0));
     }
 
-    int nt = 4;
-    if (const char * env = std::getenv("TRANSCRIBE_FAST_RNNT_THREADS"); env != nullptr && env[0] != '\0') {
-        const int parsed = std::atoi(env);
-        if (parsed >= 1 && parsed <= 8) {
-            nt = parsed;
-        }
+    out.head_kind                = HostHeadKind::RNNT;
+    out.predictor.pred_hidden    = H;
+    out.predictor.pred_vocab     = pred_vocab;
+    out.predictor.lstm.assign(hp.pred_n_layers, HostLstmLayer{});
+    out.joint.d_enc              = hp.enc_d_model;
+    out.joint.pred_hidden        = H;
+    out.joint.joint_h            = joint_h;
+    out.joint.joint_n            = joint_n;
+    out.joint.activation         = hp.joint_activation;
+    out.tdt_durations            = hp.tdt_durations;
+    out.tdt_max_symbols          = hp.tdt_max_symbols;
+    out.tdt_global_symbol_budget = hp.tdt_global_symbol_budget;
+    out.n_vocab                  = pred_vocab - 1;
+    out.blank_id                 = pred_vocab - 1;
+    out.fast_rnnt                = std::move(fw);
+    return true;
+}
+
+void prefetch_fast_rnnt(const HostDecoderWeights & w) {
+#if !defined(_WIN32)
+    if (w.fast_rnnt != nullptr && w.fast_rnnt->mmap_backing.addr() != nullptr &&
+        w.fast_rnnt->mmap_backing.size() > 0) {
+        (void) madvise(w.fast_rnnt->mmap_backing.addr(), w.fast_rnnt->mmap_backing.size(), MADV_WILLNEED);
     }
-    fw->pool      = std::make_unique<FastSpinPool>(nt);
-    fw->ready     = true;
-    out.fast_rnnt = std::move(fw);
+#else
+    (void) w;
+#endif
 }
 
 #else
@@ -1021,6 +1419,12 @@ struct FastRnntWeights {
 };
 
 static void build_fast_rnnt_weights(HostDecoderWeights &) {}
+
+bool build_ane_fast_decoder_from_gguf(const std::string &, const ParakeetHParams &, HostDecoderWeights &) {
+    return false;
+}
+
+void prefetch_fast_rnnt(const HostDecoderWeights &) {}
 
 #endif
 
@@ -1763,8 +2167,8 @@ static transcribe_status decode_rnnt_greedy_fast(const HostDecoderWeights &  w,
     const int         joint_h  = fw.joint_h;
     const int         joint_n  = fw.joint_n;
     const int         blank_id = w.blank_id;
-    const auto *      jo_w     = static_cast<const float *>(w.joint.gw_w->data);
-    const auto *      jo_b     = static_cast<const float *>(w.joint.gw_b->data);
+    const float *     jo_w     = fw.jo_w_i8_p ? nullptr : static_cast<const float *>(w.joint.gw_w->data);
+    const float *     jo_b     = fw.jo_b_p ? fw.jo_b_p : static_cast<const float *>(w.joint.gw_b->data);
 
     std::vector<float> enc_proj_buf;
     const float *      enc_proj_ptr = nullptr;
@@ -1831,8 +2235,8 @@ static transcribe_status decode_rnnt_greedy_fast(const HostDecoderWeights &  w,
     const bool use_pool = (fw.pool->n_threads > 1);
 
     auto run_pred_step = [&](int last_token) {
-        const int     tok_row = (last_token >= 0 && last_token < fw.pred_vocab) ? last_token : fw.pred_vocab;
-        const float * wx_row  = fw.wx0_emb_lut.data() + static_cast<size_t>(tok_row) * static_cast<size_t>(G);
+        const int      tok_row = (last_token >= 0 && last_token < fw.pred_vocab) ? last_token : fw.pred_vocab;
+        const __fp16 * wx_row  = fw.wx0_emb_lut_p + static_cast<size_t>(tok_row) * static_cast<size_t>(G);
 
         // Layer 0: quantize h0, run interleaved 4-gate dot + LSTM update.
         const float       sx0  = quantize_f32_to_i8(h0.data(), H, q0.data());
@@ -1841,10 +2245,10 @@ static transcribe_status decode_rnnt_greedy_fast(const HostDecoderWeights &  w,
             for (int j = j0; j < j1; ++j) {
                 const int         base = 4 * j;
                 const float32x4_t acc =
-                    vcvtq_f32_s32(dot4_i8_vec(fw.wh0_i8.data() + static_cast<size_t>(base) * static_cast<size_t>(H),
+                    vcvtq_f32_s32(dot4_i8_vec(fw.wh0_i8_p + static_cast<size_t>(base) * static_cast<size_t>(H),
                                               q0.data(), H));
-                const float32x4_t sw    = vmulq_f32(vld1q_f32(fw.wh0_sw.data() + base), vsx0);
-                const float32x4_t gates = vfmaq_f32(vld1q_f32(wx_row + base), acc, sw);
+                const float32x4_t sw    = vmulq_f32(vld1q_f32(fw.wh0_sw_p + base), vsx0);
+                const float32x4_t gates = vfmaq_f32(vcvt_f32_f16(vld1_f16(wx_row + base)), acc, sw);
                 lstm_cell_step_4gates(gates, c0[j], nc0[j], nh0[j]);
             }
         };
@@ -1872,10 +2276,10 @@ static transcribe_status decode_rnnt_greedy_fast(const HostDecoderWeights &  w,
             for (int j = j0; j < j1; ++j) {
                 const int         base = 4 * j;
                 const float32x4_t acc =
-                    vcvtq_f32_s32(dot4_i8_vec(fw.w1_cat_i8.data() + static_cast<size_t>(base) * static_cast<size_t>(K1),
+                    vcvtq_f32_s32(dot4_i8_vec(fw.w1_cat_i8_p + static_cast<size_t>(base) * static_cast<size_t>(K1),
                                               q1.data(), K1));
-                const float32x4_t sw    = vmulq_f32(vld1q_f32(fw.w1_cat_sw.data() + base), vsx1);
-                const float32x4_t gates = vfmaq_f32(vld1q_f32(fw.b1_interleaved.data() + base), acc, sw);
+                const float32x4_t sw    = vmulq_f32(vld1q_f32(fw.w1_cat_sw_p + base), vsx1);
+                const float32x4_t gates = vfmaq_f32(vld1q_f32(fw.b1_interleaved_p + base), acc, sw);
                 lstm_cell_step_4gates(gates, c1[j], nc1[j], nh1[j]);
             }
         };
@@ -1900,10 +2304,10 @@ static transcribe_status decode_rnnt_greedy_fast(const HostDecoderWeights &  w,
         auto              run_jp = [&](int r0, int r1) {
             for (int r = r0; r < r1; r += 4) {
                 const float32x4_t acc =
-                    vcvtq_f32_s32(dot4_i8_vec(fw.jp_i8.data() + static_cast<size_t>(r) * static_cast<size_t>(H),
+                    vcvtq_f32_s32(dot4_i8_vec(fw.jp_i8_p + static_cast<size_t>(r) * static_cast<size_t>(H),
                                               qout.data(), H));
-                const float32x4_t sw = vmulq_f32(vld1q_f32(fw.jp_sw.data() + r), vsxp);
-                vst1q_f32(pred_proj.data() + r, vfmaq_f32(vld1q_f32(fw.jp_b.data() + r), acc, sw));
+                const float32x4_t sw = vmulq_f32(vld1q_f32(fw.jp_sw_p + r), vsxp);
+                vst1q_f32(pred_proj.data() + r, vfmaq_f32(vld1q_f32(fw.jp_b_p + r), acc, sw));
             }
         };
         if (!use_pool) {
@@ -1965,9 +2369,13 @@ static transcribe_status decode_rnnt_greedy_fast(const HostDecoderWeights &  w,
             vst1q_f32(h_joint.data() + j,
                       vmaxq_f32(vaddq_f32(vld1q_f32(ep + j), vld1q_f32(pred_proj.data() + j)), vzero));
         }
-        std::memcpy(logits.data(), jo_b, static_cast<size_t>(joint_n) * sizeof(float));
-        cblas_sgemv(CblasRowMajor, CblasNoTrans, joint_n, joint_h, 1.0f, jo_w, joint_h, h_joint.data(), 1, 1.0f,
-                    logits.data(), 1);
+        if (fw.jo_w_i8_p != nullptr) {
+            fast_joint_out_i8(fw, h_joint.data(), 1, logits.data(), use_pool);
+        } else {
+            std::memcpy(logits.data(), jo_b, static_cast<size_t>(joint_n) * sizeof(float));
+            cblas_sgemv(CblasRowMajor, CblasNoTrans, joint_n, joint_h, 1.0f, jo_w, joint_h, h_joint.data(), 1, 1.0f,
+                        logits.data(), 1);
+        }
         t_joint_us += ggml_time_us() - t1;
 
         const int pred_token = argmax_tokens(logits.data(), joint_n, mask);
@@ -3410,9 +3818,9 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
                 float *       nh1  = r.state.h[1].data();
                 float *       nc1  = r.state.c[1].data();
 
-                const int     tok_id  = tokens[static_cast<size_t>(k)];
-                const int     tok_row = (tok_id >= 0 && tok_id < fw.pred_vocab) ? tok_id : fw.pred_vocab;
-                const float * wx_row  = fw.wx0_emb_lut.data() + static_cast<size_t>(tok_row) * static_cast<size_t>(G);
+                const int      tok_id  = tokens[static_cast<size_t>(k)];
+                const int      tok_row = (tok_id >= 0 && tok_id < fw.pred_vocab) ? tok_id : fw.pred_vocab;
+                const __fp16 * wx_row  = fw.wx0_emb_lut_p + static_cast<size_t>(tok_row) * static_cast<size_t>(G);
 
                 const float       sx0  = quantize_f32_to_i8(h0, H, fast_q0.data());
                 const float32x4_t vsx0 = vdupq_n_f32(sx0);
@@ -3420,9 +3828,9 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
                     for (int j = j0; j < j1; ++j) {
                         const int         base = 4 * j;
                         const float32x4_t acc  = vcvtq_f32_s32(dot4_i8_vec(
-                            fw.wh0_i8.data() + static_cast<size_t>(base) * static_cast<size_t>(H), fast_q0.data(), H));
-                        const float32x4_t sw    = vmulq_f32(vld1q_f32(fw.wh0_sw.data() + base), vsx0);
-                        const float32x4_t gates = vfmaq_f32(vld1q_f32(wx_row + base), acc, sw);
+                            fw.wh0_i8_p + static_cast<size_t>(base) * static_cast<size_t>(H), fast_q0.data(), H));
+                        const float32x4_t sw    = vmulq_f32(vld1q_f32(fw.wh0_sw_p + base), vsx0);
+                        const float32x4_t gates = vfmaq_f32(vcvt_f32_f16(vld1_f16(wx_row + base)), acc, sw);
                         lstm_cell_step_4gates(gates, c0[j], nc0[j], nh0[j]);
                     }
                 };
@@ -3449,10 +3857,10 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
                     for (int j = j0; j < j1; ++j) {
                         const int         base = 4 * j;
                         const float32x4_t acc  = vcvtq_f32_s32(dot4_i8_vec(
-                            fw.w1_cat_i8.data() + static_cast<size_t>(base) * static_cast<size_t>(K1),
+                            fw.w1_cat_i8_p + static_cast<size_t>(base) * static_cast<size_t>(K1),
                             fast_q1.data(), K1));
-                        const float32x4_t sw    = vmulq_f32(vld1q_f32(fw.w1_cat_sw.data() + base), vsx1);
-                        const float32x4_t gates = vfmaq_f32(vld1q_f32(fw.b1_interleaved.data() + base), acc, sw);
+                        const float32x4_t sw    = vmulq_f32(vld1q_f32(fw.w1_cat_sw_p + base), vsx1);
+                        const float32x4_t gates = vfmaq_f32(vld1q_f32(fw.b1_interleaved_p + base), acc, sw);
                         lstm_cell_step_4gates(gates, c1[j], nc1[j], nh1[j]);
                     }
                 };
@@ -3477,9 +3885,9 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
                 auto              run_jp = [&](int r0, int r1) {
                     for (int row = r0; row < r1; row += 4) {
                         const float32x4_t acc = vcvtq_f32_s32(dot4_i8_vec(
-                            fw.jp_i8.data() + static_cast<size_t>(row) * static_cast<size_t>(H), fast_qout.data(), H));
-                        const float32x4_t sw = vmulq_f32(vld1q_f32(fw.jp_sw.data() + row), vsxp);
-                        vst1q_f32(pd + row, vfmaq_f32(vld1q_f32(fw.jp_b.data() + row), acc, sw));
+                            fw.jp_i8_p + static_cast<size_t>(row) * static_cast<size_t>(H), fast_qout.data(), H));
+                        const float32x4_t sw = vmulq_f32(vld1q_f32(fw.jp_sw_p + row), vsxp);
+                        vst1q_f32(pd + row, vfmaq_f32(vld1q_f32(fw.jp_b_p + row), acc, sw));
                     }
                 };
                 if (!use_fast_pool) {
@@ -3562,8 +3970,7 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
         if (use_fast) {
             const int64_t     t0    = ggml_time_us();
             const float *     ep    = enc_proj_ptr + static_cast<size_t>(t) * static_cast<size_t>(joint_h);
-            const auto *      jo_w  = static_cast<const float *>(w.joint.gw_w->data);
-            const auto *      jo_b  = static_cast<const float *>(w.joint.gw_b->data);
+            FastRnntWeights & fw_j  = *w.fast_rnnt;
             const float32x4_t vzero = vdupq_n_f32(0.0f);
             fast_h_joint.resize(static_cast<size_t>(n) * static_cast<size_t>(joint_h));
             for (int k = 0; k < n; ++k) {
@@ -3574,21 +3981,27 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
                 }
             }
             logits.resize(static_cast<size_t>(joint_n) * static_cast<size_t>(n));
-            if (n == 1) {
-                std::memcpy(logits.data(), jo_b, static_cast<size_t>(joint_n) * sizeof(float));
-                cblas_sgemv(CblasRowMajor, CblasNoTrans, joint_n, joint_h, 1.0f, jo_w, joint_h, fast_h_joint.data(), 1,
-                            1.0f, logits.data(), 1);
+            if (fw_j.jo_w_i8_p != nullptr && n <= 8) {
+                fast_joint_out_i8(fw_j, fast_h_joint.data(), n, logits.data(), use_fast_pool);
             } else {
-                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, n, joint_n, joint_h, 1.0f, fast_h_joint.data(),
-                            joint_h, jo_w, joint_h, 0.0f, logits.data(), joint_n);
-                for (int k = 0; k < n; ++k) {
-                    float * row = logits.data() + static_cast<size_t>(k) * static_cast<size_t>(joint_n);
-                    int     j   = 0;
-                    for (; j + 3 < joint_n; j += 4) {
-                        vst1q_f32(row + j, vaddq_f32(vld1q_f32(row + j), vld1q_f32(jo_b + j)));
-                    }
-                    for (; j < joint_n; ++j) {
-                        row[j] += jo_b[j];
+                const float * jo_w = static_cast<const float *>(w.joint.gw_w->data);
+                const float * jo_b = fw_j.jo_b_p ? fw_j.jo_b_p : static_cast<const float *>(w.joint.gw_b->data);
+                if (n == 1) {
+                    std::memcpy(logits.data(), jo_b, static_cast<size_t>(joint_n) * sizeof(float));
+                    cblas_sgemv(CblasRowMajor, CblasNoTrans, joint_n, joint_h, 1.0f, jo_w, joint_h,
+                                fast_h_joint.data(), 1, 1.0f, logits.data(), 1);
+                } else {
+                    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, n, joint_n, joint_h, 1.0f,
+                                fast_h_joint.data(), joint_h, jo_w, joint_h, 0.0f, logits.data(), joint_n);
+                    for (int k = 0; k < n; ++k) {
+                        float * row = logits.data() + static_cast<size_t>(k) * static_cast<size_t>(joint_n);
+                        int     j   = 0;
+                        for (; j + 3 < joint_n; j += 4) {
+                            vst1q_f32(row + j, vaddq_f32(vld1q_f32(row + j), vld1q_f32(jo_b + j)));
+                        }
+                        for (; j < joint_n; ++j) {
+                            row[j] += jo_b[j];
+                        }
                     }
                 }
             }

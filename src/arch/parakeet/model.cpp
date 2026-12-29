@@ -48,6 +48,9 @@
 #include <memory>
 #include <set>
 #include <string>
+#ifdef __APPLE__
+#    include <malloc/malloc.h>
+#endif
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -793,6 +796,33 @@ transcribe_status load_weights(Loader & loader, const transcribe_model_load_para
         m->mel.emplace(cfg);
     }
 
+    // Fast ANE-only load path: when a sibling `.ane` CoreML bundle exists for
+    // Parakeet Unified EN 0.6B RNN-T (no embedded diarizer / prompt / debug),
+    // skip Metal init, 37 GPU shader compilations, 697 MB weight upload, BN
+    // fusion, and duplicate ggml decoder buffers completely. Only the 11 tiny
+    // decoder tensors are packed once into a clean read-only mmap cache.
+    if (m->hparams.head_kind == HeadKind::RNNT &&
+        (m->hparams.enc_att_context_style == ParakeetHParams::AttContextStyle::Regular ||
+         m->hparams.enc_att_context_style == ParakeetHParams::AttContextStyle::ChunkedLimitedWithRc) &&
+        m->hparams.enc_n_layers == 24 && m->hparams.enc_d_model == 1024 && !m->hparams.has_prompt &&
+        !m->hparams.kestrel_length_masking && !transcribe::debug::enabled()) {
+        const std::string ane_dir = resolve_parakeet_ane_dir(loader.path());
+        if (!ane_dir.empty()) {
+            // Check quickly that this GGUF is not a multitalker bundle with an embedded diarizer.
+            const int64_t k_emb = gguf_find_key(loader.gguf(), "stt.parakeet.diarizer.embedded");
+            const bool    has_diar = (k_emb >= 0 && gguf_get_val_bool(loader.gguf(), k_emb));
+            if (!has_diar &&
+                m->ane_encoder.load(ane_dir, m->hparams.fe_num_mels, m->hparams.joint_hidden) &&
+                build_ane_fast_decoder_from_gguf(loader.path(), m->hparams, m->host_decoder)) {
+                m->backend = "ANE";
+#ifdef __APPLE__
+                malloc_zone_pressure_relief(nullptr, 0);
+#endif
+                return TRANSCRIBE_OK;
+            }
+        }
+    }
+
     // Reopen the file with no_alloc=true + ctx=&ctx_meta: ggml builds the
     // tensor catalog (metadata only), then we bind a backend, allocate a
     // buffer for every tensor, and stream the data section into it. The
@@ -1522,8 +1552,17 @@ transcribe_status run_one_shot_inner(ParakeetSession *             pc,
             pc->t_encode_us = ggml_time_us() - t_enc_start;
             pc->t_decode_us = 0;
             pc->encoder_out = nullptr;
-            return decode_and_populate(pc, pm, params, pc->enc_host.data(), T_enc_ane, pm->hparams.joint_hidden,
-                                       /*utt_index=*/-1, nullptr, /*enc_is_projected=*/true);
+            const transcribe_status dec_st =
+                decode_and_populate(pc, pm, params, pc->enc_host.data(), T_enc_ane, pm->hparams.joint_hidden,
+                                    /*utt_index=*/-1, nullptr, /*enc_is_projected=*/true);
+            // Cap scratch buffer retention after unusually long clips (>15s) so peak heap isn't pinned forever
+            if (pc->mel_buf.capacity() > 128u * 2048u) {
+                std::vector<float>().swap(pc->mel_buf);
+            }
+            if (pc->enc_host.capacity() > 256u * static_cast<size_t>(pm->hparams.joint_hidden)) {
+                std::vector<float>().swap(pc->enc_host);
+            }
+            return dec_st;
         }
     }
 
@@ -2195,7 +2234,7 @@ transcribe_status run(transcribe_session *          session,
 
     auto * pc = static_cast<ParakeetSession *>(session);
     auto * pm = static_cast<ParakeetModel *>(pc->model);
-    if (pm == nullptr || pm->plan.scheduler_list.empty()) {
+    if (pm == nullptr || (pm->plan.scheduler_list.empty() && !pm->ane_encoder.ready())) {
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
 
@@ -2469,7 +2508,7 @@ transcribe_status run_batch(transcribe_session *          session,
     }
     auto * pc = static_cast<ParakeetSession *>(session);
     auto * pm = static_cast<ParakeetModel *>(pc->model);
-    if (pm == nullptr || pm->plan.scheduler_list.empty() || !pm->mel.has_value()) {
+    if (pm == nullptr || (pm->plan.scheduler_list.empty() && !pm->ane_encoder.ready()) || !pm->mel.has_value()) {
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
     transcribe::debug::init();
@@ -3981,7 +4020,7 @@ transcribe_status stream_begin(transcribe_session *             session,
                                const transcribe_stream_params * stream_params) {
     auto * pc = static_cast<ParakeetSession *>(session);
     auto * pm = static_cast<ParakeetModel *>(pc->model);
-    if (pm == nullptr || pm->plan.scheduler_list.empty()) {
+    if (pm == nullptr || (pm->plan.scheduler_list.empty() && !pm->ane_encoder.ready())) {
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
 
@@ -4364,7 +4403,7 @@ transcribe_status stream_feed(transcribe_session *       session,
 transcribe_status stream_finalize(transcribe_session * session, transcribe_stream_update * update) {
     auto * pc = static_cast<ParakeetSession *>(session);
     auto * pm = static_cast<ParakeetModel *>(pc->model);
-    if (pm == nullptr || pm->plan.scheduler_list.empty()) {
+    if (pm == nullptr || (pm->plan.scheduler_list.empty() && !pm->ane_encoder.ready())) {
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
     if (!pm->mel.has_value()) {
@@ -4603,6 +4642,7 @@ extern "C" bool transcribe_parakeet_prewarm_ane(struct transcribe_session * sess
         if (pm == nullptr || !pm->ane_encoder.ready()) {
             return false;
         }
+        transcribe::parakeet::prefetch_fast_rnnt(pm->host_decoder);
         return pm->ane_encoder.prewarm_bucket(long_bucket != 0);
     } catch (...) {
         return false;

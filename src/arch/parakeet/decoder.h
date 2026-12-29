@@ -195,6 +195,17 @@ struct HostDecoderWeights {
 // `out` in an indeterminate state.
 transcribe_status build_host_decoder_weights(const ParakeetModel & model, HostDecoderWeights & out);
 
+// ANE-only lightweight decoder loader: reads only the 11 predictor/joint
+// tensors from GGUF on first run, packs FastRnntWeights + joint.out into
+// a sibling read-only mmap cache (<gguf>.fastdec.v1), and mmaps it cleanly
+// with zero Metal/ggml weight buffers and zero dirty weight footprint.
+bool build_ane_fast_decoder_from_gguf(const std::string & gguf_path,
+                                      const ParakeetHParams & hp,
+                                      HostDecoderWeights & out);
+
+// Asynchronous MADV_WILLNEED prefetch for the mmap'd FastRnntWeights cache.
+void prefetch_fast_rnnt(const HostDecoderWeights & w);
+
 // One (h, c) pair per LSTM layer. The decoder owns one "current"
 // (committed) state and one "scratch" state (computed each iteration,
 // committed only when a non-blank token is emitted). Sized once in
