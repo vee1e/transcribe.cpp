@@ -15,7 +15,16 @@ bool ParakeetAneEncoder::load(const std::string &, int, int) {
     return false;
 }
 
-bool ParakeetAneEncoder::encode(const float *, int, std::vector<float> &, int &) {
+bool ParakeetAneEncoder::encode(const float *,
+                                int,
+                                std::vector<float> &,
+                                int &,
+                                bool (*)(void *),
+                                void *,
+                                bool * aborted) {
+    if (aborted != nullptr) {
+        *aborted = false;
+    }
     return false;
 }
 

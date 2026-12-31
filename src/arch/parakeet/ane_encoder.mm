@@ -322,7 +322,16 @@ bool ParakeetAneEncoder::load(const std::string & ane_dir, int n_mels, int joint
     return true;
 }
 
-bool ParakeetAneEncoder::encode(const float * mel_ft, int T_mel, std::vector<float> & out_enc_proj, int & out_T_enc) {
+bool ParakeetAneEncoder::encode(const float *        mel_ft,
+                                int                  T_mel,
+                                std::vector<float> & out_enc_proj,
+                                int &                out_T_enc,
+                                bool (*should_abort)(void *),
+                                void * abort_ud,
+                                bool * aborted) {
+    if (aborted != nullptr) {
+        *aborted = false;
+    }
     if (!ready() || mel_ft == nullptr || T_mel <= 0) {
         return false;
     }
@@ -337,6 +346,12 @@ bool ParakeetAneEncoder::encode(const float * mel_ft, int T_mel, std::vector<flo
     // Fast path: single bucket covers the entire clip.
     for (auto & bp : impl->buckets) {
         if (T_enc <= bp->T) {
+            if (should_abort != nullptr && should_abort(abort_ud)) {
+                if (aborted != nullptr) {
+                    *aborted = true;
+                }
+                return false;
+            }
             return impl->run_bucket(*bp, mel_ft, T_mel, /*mel_col_offset=*/0, /*mel_cols=*/T_mel,
                                     out_enc_proj.data(), /*dst_frame_start=*/0, /*keep_start=*/0, /*keep_end=*/T_enc);
         }
@@ -351,6 +366,12 @@ bool ParakeetAneEncoder::encode(const float * mel_ft, int T_mel, std::vector<flo
 
     int win_start = 0;
     while (win_start < T_enc) {
+        if (should_abort != nullptr && should_abort(abort_ud)) {
+            if (aborted != nullptr) {
+                *aborted = true;
+            }
+            return false;
+        }
         const int mel_start = win_start * 8;
         const int mel_end   = std::min(T_mel, (win_start + T_win) * 8);
         const int local_T   = sub2(sub2(sub2(mel_end - mel_start)));

@@ -28,7 +28,15 @@ struct ParakeetAneEncoder {
 
     // Encode row-major mel [n_mels, T_mel] -> row-major enc_proj [T_enc, joint_h].
     // Returns true on success and writes `out_T_enc`.
-    bool encode(const float * mel_ft, int T_mel, std::vector<float> & out_enc_proj, int & out_T_enc);
+    // Optional `should_abort` is polled between chunked windows; if it returns true,
+    // encoding stops early and returns false with `*aborted = true`.
+    bool encode(const float *        mel_ft,
+                int                  T_mel,
+                std::vector<float> & out_enc_proj,
+                int &                out_T_enc,
+                bool (*should_abort)(void *) = nullptr,
+                void * abort_ud              = nullptr,
+                bool * aborted               = nullptr);
 
     // Buffered-streaming variant: encodes a single window that fits inside a bucket,
     // masking conv/attention overhang frames beyond `valid_frames`.

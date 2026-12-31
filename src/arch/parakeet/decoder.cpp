@@ -664,8 +664,13 @@ struct FastSpinPool {
     std::condition_variable  cv;
     std::atomic<bool>        burst_active{ false };
     std::atomic<bool>        stop{ false };
-    std::atomic<uint64_t>    epoch{ 0 };
-    std::atomic<int>         done{ 0 };
+    // Packed work state: [63:24] epoch | [23:12] total_chunks | [11:0] next_chunk.
+    // A worker only touches fn_ptr/fn_ctx after winning a CAS on next_chunk < total_chunks,
+    // and run_chunks() waits only for chunks_done == total_chunks — never for sleeping or
+    // preempted workers that did not claim a chunk.
+    alignas(64) std::atomic<uint64_t> job_state{ 0 };
+    alignas(64) std::atomic<int>      chunks_done{ 0 };
+    uint64_t                 epoch_counter = 0;
     void (*fn_ptr)(void *, int) = nullptr;
     void * fn_ctx               = nullptr;
 
@@ -673,12 +678,10 @@ struct FastSpinPool {
         const int nw = n_threads - 1;
         workers.reserve(static_cast<size_t>(nw));
         for (int w = 0; w < nw; ++w) {
-            const int tid = w + 1;
-            workers.emplace_back([this, tid]() {
+            workers.emplace_back([this]() {
 #ifdef __APPLE__
                 pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
-                uint64_t my_epoch = 0;
                 while (true) {
                     if (!burst_active.load(std::memory_order_acquire)) {
                         std::unique_lock<std::mutex> lk(mtx);
@@ -690,11 +693,15 @@ struct FastSpinPool {
                         }
                         continue;
                     }
-                    const uint64_t cur = epoch.load(std::memory_order_acquire);
-                    if (cur != my_epoch) {
-                        my_epoch = cur;
-                        fn_ptr(fn_ctx, tid);
-                        done.fetch_add(1, std::memory_order_release);
+                    uint64_t s   = job_state.load(std::memory_order_acquire);
+                    uint32_t c   = static_cast<uint32_t>(s & 0xFFFu);
+                    uint32_t tot = static_cast<uint32_t>((s >> 12) & 0xFFFu);
+                    if (c < tot) {
+                        if (job_state.compare_exchange_weak(s, s + 1, std::memory_order_acq_rel,
+                                                            std::memory_order_acquire)) {
+                            fn_ptr(fn_ctx, static_cast<int>(c));
+                            chunks_done.fetch_add(1, std::memory_order_release);
+                        }
                     } else {
                         __asm__ volatile("yield");
                     }
@@ -736,20 +743,36 @@ struct FastSpinPool {
         burst_active.store(false, std::memory_order_release);
     }
 
-    template <typename Fn> void run(Fn && fn) {
-        const int nw = static_cast<int>(workers.size());
-        if (nw == 0) {
-            fn(0);
+    template <typename Fn> void run_chunks(int total_chunks, Fn && fn) {
+        if (total_chunks <= 0) {
+            return;
+        }
+        if (workers.empty() || total_chunks == 1 || total_chunks > 4095) {
+            for (int c = 0; c < total_chunks; ++c) {
+                fn(c);
+            }
             return;
         }
         fn_ctx = static_cast<void *>(&fn);
-        fn_ptr = [](void * ctx, int tid) {
-            (*static_cast<Fn *>(ctx))(tid);
+        fn_ptr = [](void * ctx, int chunk) {
+            (*static_cast<Fn *>(ctx))(chunk);
         };
-        done.store(0, std::memory_order_relaxed);
-        epoch.fetch_add(1, std::memory_order_release);
-        fn(0);
-        while (done.load(std::memory_order_acquire) < nw) {
+        chunks_done.store(0, std::memory_order_relaxed);
+        const uint64_t ep = ++epoch_counter;
+        job_state.store((ep << 24) | (static_cast<uint64_t>(total_chunks) << 12), std::memory_order_release);
+        for (;;) {
+            uint64_t s   = job_state.load(std::memory_order_acquire);
+            uint32_t c   = static_cast<uint32_t>(s & 0xFFFu);
+            uint32_t tot = static_cast<uint32_t>((s >> 12) & 0xFFFu);
+            if (c >= tot) {
+                break;
+            }
+            if (job_state.compare_exchange_weak(s, s + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                fn(static_cast<int>(c));
+                chunks_done.fetch_add(1, std::memory_order_release);
+            }
+        }
+        while (chunks_done.load(std::memory_order_acquire) < total_chunks) {
             __asm__ volatile("yield");
         }
     }
@@ -874,15 +897,35 @@ static inline void fast_joint_out_i8(FastRnntWeights & fw,
         scales[k] = quantize_f32_to_i8(h_joint + static_cast<size_t>(k) * static_cast<size_t>(joint_h), joint_h, q_buf[k]);
     }
     auto run_rows = [&](int r0, int r1) {
-        for (int k = 0; k < nb; ++k) {
-            const float32x4_t vsx = vdupq_n_f32(scales[k]);
-            float *           out = logits_out + static_cast<size_t>(k) * static_cast<size_t>(joint_n);
-            const int8_t *    qk  = q_buf[k];
+        if (nb == 1) {
+            const float32x4_t vsx = vdupq_n_f32(scales[0]);
+            const int8_t *    q0  = q_buf[0];
             for (int r = r0; r < r1; r += 4) {
                 const float32x4_t acc =
-                    vcvtq_f32_s32(dot4_i8_vec(jw + static_cast<size_t>(r) * static_cast<size_t>(joint_h), qk, joint_h));
+                    vcvtq_f32_s32(dot4_i8_vec(jw + static_cast<size_t>(r) * static_cast<size_t>(joint_h), q0, joint_h));
                 const float32x4_t sw  = vmulq_f32(vld1q_f32(jsw + r), vsx);
                 const float32x4_t val = vfmaq_f32(vld1q_f32(jb + r), acc, sw);
+                if (r + 4 <= joint_n) {
+                    vst1q_f32(logits_out + r, val);
+                } else {
+                    alignas(16) float tmp[4];
+                    vst1q_f32(tmp, val);
+                    for (int i = 0; r + i < joint_n; ++i) {
+                        logits_out[r + i] = tmp[i];
+                    }
+                }
+            }
+            return;
+        }
+        for (int r = r0; r < r1; r += 4) {
+            const int8_t *    w4  = jw + static_cast<size_t>(r) * static_cast<size_t>(joint_h);
+            const float32x4_t vsw = vld1q_f32(jsw + r);
+            const float32x4_t vb  = vld1q_f32(jb + r);
+            for (int k = 0; k < nb; ++k) {
+                float *           out = logits_out + static_cast<size_t>(k) * static_cast<size_t>(joint_n);
+                const float32x4_t acc = vcvtq_f32_s32(dot4_i8_vec(w4, q_buf[k], joint_h));
+                const float32x4_t sw  = vmulq_f32(vsw, vdupq_n_f32(scales[k]));
+                const float32x4_t val = vfmaq_f32(vb, acc, sw);
                 if (r + 4 <= joint_n) {
                     vst1q_f32(out + r, val);
                 } else {
@@ -898,15 +941,11 @@ static inline void fast_joint_out_i8(FastRnntWeights & fw,
     if (!use_pool) {
         run_rows(0, n_pad4);
     } else {
-        std::atomic<int> next_r{ 0 };
-        fw.pool->run([&](int) {
-            for (;;) {
-                const int r0 = next_r.fetch_add(64, std::memory_order_relaxed);
-                if (r0 >= n_pad4) {
-                    break;
-                }
-                run_rows(r0, std::min(n_pad4, r0 + 64));
-            }
+        constexpr int kChunkRows = 128;
+        const int     n_chunks   = (n_pad4 + kChunkRows - 1) / kChunkRows;
+        fw.pool->run_chunks(n_chunks, [&](int c) {
+            const int r0 = c * kChunkRows;
+            run_rows(r0, std::min(n_pad4, r0 + kChunkRows));
         });
     }
 }
@@ -2255,15 +2294,11 @@ static transcribe_status decode_rnnt_greedy_fast(const HostDecoderWeights &  w,
         if (!use_pool) {
             run_l0(0, H);
         } else {
-            std::atomic<int> next_j{ 0 };
-            fw.pool->run([&](int) {
-                for (;;) {
-                    const int j0 = next_j.fetch_add(16, std::memory_order_relaxed);
-                    if (j0 >= H) {
-                        break;
-                    }
-                    run_l0(j0, std::min(H, j0 + 16));
-                }
+            constexpr int kChunkJ  = 32;
+            const int     n_chunks = (H + kChunkJ - 1) / kChunkJ;
+            fw.pool->run_chunks(n_chunks, [&](int c) {
+                const int j0 = c * kChunkJ;
+                run_l0(j0, std::min(H, j0 + kChunkJ));
             });
         }
 
@@ -2286,15 +2321,11 @@ static transcribe_status decode_rnnt_greedy_fast(const HostDecoderWeights &  w,
         if (!use_pool) {
             run_l1(0, H);
         } else {
-            std::atomic<int> next_j{ 0 };
-            fw.pool->run([&](int) {
-                for (;;) {
-                    const int j0 = next_j.fetch_add(16, std::memory_order_relaxed);
-                    if (j0 >= H) {
-                        break;
-                    }
-                    run_l1(j0, std::min(H, j0 + 16));
-                }
+            constexpr int kChunkJ  = 32;
+            const int     n_chunks = (H + kChunkJ - 1) / kChunkJ;
+            fw.pool->run_chunks(n_chunks, [&](int c) {
+                const int j0 = c * kChunkJ;
+                run_l1(j0, std::min(H, j0 + kChunkJ));
             });
         }
 
@@ -2313,15 +2344,11 @@ static transcribe_status decode_rnnt_greedy_fast(const HostDecoderWeights &  w,
         if (!use_pool) {
             run_jp(0, joint_h);
         } else {
-            std::atomic<int> next_r{ 0 };
-            fw.pool->run([&](int) {
-                for (;;) {
-                    const int r0 = next_r.fetch_add(32, std::memory_order_relaxed);
-                    if (r0 >= joint_h) {
-                        break;
-                    }
-                    run_jp(r0, std::min(joint_h, r0 + 32));
-                }
+            constexpr int kChunkR  = 80;
+            const int     n_chunks = (joint_h + kChunkR - 1) / kChunkR;
+            fw.pool->run_chunks(n_chunks, [&](int c) {
+                const int r0 = c * kChunkR;
+                run_jp(r0, std::min(joint_h, r0 + kChunkR));
             });
         }
     };
@@ -3837,15 +3864,11 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
                 if (!use_fast_pool) {
                     run_l0(0, H);
                 } else {
-                    std::atomic<int> next_j{ 0 };
-                    fw.pool->run([&](int) {
-                        for (;;) {
-                            const int j0 = next_j.fetch_add(16, std::memory_order_relaxed);
-                            if (j0 >= H) {
-                                break;
-                            }
-                            run_l0(j0, std::min(H, j0 + 16));
-                        }
+                    constexpr int kChunkJ  = 32;
+                    const int     n_chunks = (H + kChunkJ - 1) / kChunkJ;
+                    fw.pool->run_chunks(n_chunks, [&](int c) {
+                        const int j0 = c * kChunkJ;
+                        run_l0(j0, std::min(H, j0 + kChunkJ));
                     });
                 }
 
@@ -3867,15 +3890,11 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
                 if (!use_fast_pool) {
                     run_l1(0, H);
                 } else {
-                    std::atomic<int> next_j{ 0 };
-                    fw.pool->run([&](int) {
-                        for (;;) {
-                            const int j0 = next_j.fetch_add(16, std::memory_order_relaxed);
-                            if (j0 >= H) {
-                                break;
-                            }
-                            run_l1(j0, std::min(H, j0 + 16));
-                        }
+                    constexpr int kChunkJ  = 32;
+                    const int     n_chunks = (H + kChunkJ - 1) / kChunkJ;
+                    fw.pool->run_chunks(n_chunks, [&](int c) {
+                        const int j0 = c * kChunkJ;
+                        run_l1(j0, std::min(H, j0 + kChunkJ));
                     });
                 }
 
@@ -3893,15 +3912,11 @@ transcribe_status decode_rnnt_tree(const HostDecoderWeights &    w,
                 if (!use_fast_pool) {
                     run_jp(0, joint_h);
                 } else {
-                    std::atomic<int> next_r{ 0 };
-                    fw.pool->run([&](int) {
-                        for (;;) {
-                            const int r0 = next_r.fetch_add(32, std::memory_order_relaxed);
-                            if (r0 >= joint_h) {
-                                break;
-                            }
-                            run_jp(r0, std::min(joint_h, r0 + 32));
-                        }
+                    constexpr int kChunkR  = 80;
+                    const int     n_chunks = (joint_h + kChunkR - 1) / kChunkR;
+                    fw.pool->run_chunks(n_chunks, [&](int c) {
+                        const int r0 = c * kChunkR;
+                        run_jp(r0, std::min(joint_h, r0 + kChunkR));
                     });
                 }
                 r.proj = std::move(proj);

@@ -1546,12 +1546,23 @@ transcribe_status run_one_shot_inner(ParakeetSession *             pc,
     // ggml compute_ctx arena (which ANE never touches).
     if (pm->ane_encoder.ready() && !spk_supervision && !kestrel_masks && !hp_run.has_prompt &&
         !transcribe::debug::enabled()) {
+        if (pc->poll_abort()) {
+            return TRANSCRIBE_ERR_ABORTED;
+        }
         const int64_t t_enc_start = ggml_time_us();
         int           T_enc_ane   = 0;
-        if (pm->ane_encoder.encode(pc->mel_buf.data(), mel_n_frames, pc->enc_host, T_enc_ane)) {
+        bool          ane_aborted = false;
+        auto          ane_poll    = [](void * ud) -> bool {
+            return static_cast<ParakeetSession *>(ud)->poll_abort();
+        };
+        if (pm->ane_encoder.encode(pc->mel_buf.data(), mel_n_frames, pc->enc_host, T_enc_ane, ane_poll, pc,
+                                   &ane_aborted)) {
             pc->t_encode_us = ggml_time_us() - t_enc_start;
             pc->t_decode_us = 0;
             pc->encoder_out = nullptr;
+            if (pc->poll_abort()) {
+                return TRANSCRIBE_ERR_ABORTED;
+            }
             const transcribe_status dec_st =
                 decode_and_populate(pc, pm, params, pc->enc_host.data(), T_enc_ane, pm->hparams.joint_hidden,
                                     /*utt_index=*/-1, nullptr, /*enc_is_projected=*/true);
@@ -1563,6 +1574,9 @@ transcribe_status run_one_shot_inner(ParakeetSession *             pc,
                 std::vector<float>().swap(pc->enc_host);
             }
             return dec_st;
+        }
+        if (ane_aborted) {
+            return TRANSCRIBE_ERR_ABORTED;
         }
     }
 

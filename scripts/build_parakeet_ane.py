@@ -136,7 +136,7 @@ def make_calib_sample(wav_path, T_bucket):
     }
 
 
-def build_bucket(W, T, calib_wavs, out_dir, use_w8a8=True):
+def build_bucket(W, T, calib_wavs, out_dir, use_w8a8=True, weight_mode="int8"):
     D, H, Dh = 1024, 8, 128
     scale = 1.0 / math.sqrt(Dh)
     pos_emb = make_pos_emb(T, D)
@@ -355,11 +355,43 @@ def build_bucket(W, T, calib_wavs, out_dir, use_w8a8=True):
         compute_units=ct.ComputeUnit.CPU_AND_NE,
         minimum_deployment_target=ct.target.macOS15,
     )
-    # W8A16 linear symmetric per-channel weights (skip tiny depthwise convs via threshold=16384)
-    w_cfg = cto.OptimizationConfig(
-        global_config=cto.OpLinearQuantizerConfig(mode="linear_symmetric", dtype="int8", weight_threshold=16384)
-    )
-    mlmodel = cto.linear_quantize_weights(mlmodel, config=w_cfg)
+    if weight_mode == "int8":
+        # W8A16 linear symmetric per-channel weights (skip tiny depthwise convs via threshold=16384)
+        w_cfg = cto.OptimizationConfig(
+            global_config=cto.OpLinearQuantizerConfig(mode="linear_symmetric", dtype="int8", weight_threshold=16384)
+        )
+        mlmodel = cto.linear_quantize_weights(mlmodel, config=w_cfg)
+        mode_tag = "W8A8" if (use_w8a8 and calib_wavs) else "W8A16"
+    elif weight_mode == "int4":
+        # W4A16 blockwise int4 symmetric weights (native M4 ANE weight decompression on macOS 15+)
+        w_cfg = cto.OptimizationConfig(
+            global_config=cto.OpLinearQuantizerConfig(
+                mode="linear_symmetric",
+                dtype="int4",
+                granularity="per_block",
+                block_size=32,
+                weight_threshold=16384,
+            )
+        )
+        mlmodel = cto.linear_quantize_weights(mlmodel, config=w_cfg)
+        use_w8a8 = False
+        mode_tag = "W4A16-int4-b32"
+    elif weight_mode == "pal4":
+        # 4-bit LUT palettization (grouped channel, group_size=16) for M3/M4 ANE LUT decompression
+        w_cfg = cto.OptimizationConfig(
+            global_config=cto.OpPalettizerConfig(
+                mode="kmeans",
+                nbits=4,
+                granularity="per_grouped_channel",
+                group_size=16,
+                weight_threshold=16384,
+            )
+        )
+        mlmodel = cto.palettize_weights(mlmodel, config=w_cfg)
+        use_w8a8 = False
+        mode_tag = "W4A16-pal4-g16"
+    else:
+        raise ValueError(f"Unknown weight_mode: {weight_mode}")
 
     if use_w8a8 and calib_wavs:
         # Quantize activations ONLY on Conformer block 1x1 linears; keep pre_encode, depthwise, and enc_proj in FP16!
@@ -388,7 +420,7 @@ def build_bucket(W, T, calib_wavs, out_dir, use_w8a8=True):
     shutil.copytree(compiled_tmp, c_path)
     # Remove the uncompiled .mlpackage to save 600 MB/bucket on disk (keep only .mlmodelc!)
     shutil.rmtree(pkg_path)
-    print(f"Built & compiled T={T} ({'W8A8' if use_w8a8 else 'W8A16'}) in {time.perf_counter()-t0:.1f}s -> {c_path}")
+    print(f"Built & compiled T={T} ({mode_tag}) in {time.perf_counter()-t0:.1f}s -> {c_path}")
 
 
 def main():
@@ -397,6 +429,7 @@ def main():
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--samples-dir", required=True)
     ap.add_argument("--buckets", default="32,60,100,144")
+    ap.add_argument("--weight-mode", default="int8", choices=["int8", "int4", "pal4"])
     args = ap.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
@@ -407,10 +440,10 @@ def main():
         if os.path.exists(os.path.join(args.samples_dir, w))
     ]
     for T in [int(x) for x in args.buckets.split(",")]:
-        # T=48 is weight-bandwidth bound (W8A16 and W8A8 are both 5.9 ms), so W8A16 gives full FP16 activations
-        # at zero speed cost! T=96 and T=144 are compute-bound where W8A8 gives 1.6-2x speedup!
-        use_w8a8 = T >= 96
-        build_bucket(W, T, calib_wavs, args.out_dir, use_w8a8=use_w8a8)
+        # T=48/60 is weight-bandwidth bound (W8A16 and W8A8 are both ~6 ms), so W8A16 gives full FP16 activations
+        # at zero speed cost! T>=96 is compute-bound where W8A8 gives 1.6-2x speedup!
+        use_w8a8 = (args.weight_mode == "int8") and (T >= 96)
+        build_bucket(W, T, calib_wavs, args.out_dir, use_w8a8=use_w8a8, weight_mode=args.weight_mode)
 
 
 if __name__ == "__main__":
