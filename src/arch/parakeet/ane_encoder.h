@@ -47,7 +47,8 @@ struct ParakeetAneEncoder {
                          int &                out_T_enc);
 
     // Direct ANE bucket prewarm (zero mel, zero decoder, zero host copy).
-    bool prewarm_bucket(bool long_bucket);
+    // target_T: 0 = smallest bucket, 1 = largest bucket, >1 = smallest bucket with T >= target_T.
+    bool prewarm_bucket(int target_T);
 };
 
 // Resolve the `.ane` bundle directory for a loaded GGUF path:

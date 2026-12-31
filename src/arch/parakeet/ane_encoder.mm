@@ -431,11 +431,22 @@ bool ParakeetAneEncoder::encode_buffered(const float *        mel_ft,
     return false;
 }
 
-bool ParakeetAneEncoder::prewarm_bucket(bool long_bucket) {
+bool ParakeetAneEncoder::prewarm_bucket(int target_T) {
     if (!ready()) {
         return false;
     }
-    AneBucket & b = long_bucket ? *impl->buckets.back() : *impl->buckets.front();
+    AneBucket * chosen = impl->buckets.back().get();
+    if (target_T <= 0) {
+        chosen = impl->buckets.front().get();
+    } else if (target_T > 1) {
+        for (auto & bp : impl->buckets) {
+            if (bp->T >= target_T) {
+                chosen = bp.get();
+                break;
+            }
+        }
+    }
+    AneBucket & b = *chosen;
     std::lock_guard<std::mutex> lock(b.mtx);
     @autoreleasepool {
         NSError * err = nil;

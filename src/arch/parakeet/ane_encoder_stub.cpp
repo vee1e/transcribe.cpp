@@ -32,6 +32,10 @@ bool ParakeetAneEncoder::encode_buffered(const float *, int, int, std::vector<fl
     return false;
 }
 
+bool ParakeetAneEncoder::prewarm_bucket(int) {
+    return false;
+}
+
 std::string resolve_parakeet_ane_dir(const std::string &) {
     return {};
 }

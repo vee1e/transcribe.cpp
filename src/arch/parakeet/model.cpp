@@ -4647,7 +4647,7 @@ extern "C" void transcribe_parakeet_buffered_stream_ext_init(struct transcribe_p
     p->right_ms = -1;
 }
 
-extern "C" bool transcribe_parakeet_prewarm_ane(struct transcribe_session * session, int long_bucket) {
+extern "C" bool transcribe_parakeet_prewarm_ane(struct transcribe_session * session, int target_T) {
     try {
         if (session == nullptr || session->model == nullptr) {
             return false;
@@ -4657,7 +4657,7 @@ extern "C" bool transcribe_parakeet_prewarm_ane(struct transcribe_session * sess
             return false;
         }
         transcribe::parakeet::prefetch_fast_rnnt(pm->host_decoder);
-        return pm->ane_encoder.prewarm_bucket(long_bucket != 0);
+        return pm->ane_encoder.prewarm_bucket(target_T);
     } catch (...) {
         return false;
     }
